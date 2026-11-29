@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.25.22';
+export const APP_VERSION = '1.25.28';
 
 export type EntryType = 'income' | 'expense' | 'saving';
 

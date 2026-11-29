@@ -1215,6 +1215,97 @@ export function resolveReallocateFundAccountAndAmount(
   };
 }
 
+/**
+ * Returns the strictly filtered list of Goal Funds (and Unallocated balance if > 0)
+ * that currently hold a positive balance (> 0) inside the selected Bank Account for the Withdraw modal.
+ */
+export function getWithdrawFundsForSelectedAccount<
+  TFund extends {
+    id: string;
+    name: string;
+    currentBalance: number;
+    accounts: { accountId: string; amount: number }[];
+  }
+>(
+  accountId: string | undefined,
+  categoryFunds: TFund[],
+  unallocatedFund?: TFund
+): {
+  namedFundsInAccount: { fund: TFund; inBankAmount: number }[];
+  unallocatedInAccount: number;
+  hasFundsInSelectedBank: boolean;
+} {
+  const targetAccId = (accountId || '').trim();
+  const namedFunds = categoryFunds.filter((f) => f.id !== 'fund-general-unallocated');
+  const namedFundsInAccount = namedFunds
+    .map((f) => {
+      const slice = f.accounts.find((a) => a.accountId === targetAccId);
+      return { fund: f, inBankAmount: roundCurrency(slice?.amount || 0) };
+    })
+    .filter((item) => item.inBankAmount > 0.005);
+
+  const unallocatedInAccount = roundCurrency(
+    unallocatedFund?.accounts.find((a) => a.accountId === targetAccId)?.amount || 0
+  );
+
+  return {
+    namedFundsInAccount,
+    unallocatedInAccount: unallocatedInAccount > 0.005 ? unallocatedInAccount : 0,
+    hasFundsInSelectedBank:
+      namedFundsInAccount.length > 0 || unallocatedInAccount > 0.005,
+  };
+}
+
+/**
+ * Resolves the default Goal Fund to select in the Withdraw modal for a given Bank Account,
+ * ensuring the selected fund always resides in that Bank Account when available.
+ */
+export function resolveDefaultWithdrawFundForAccount<
+  TFund extends {
+    id: string;
+    name: string;
+    currentBalance: number;
+    accounts: { accountId: string; amount: number }[];
+  }
+>(
+  accountId: string | undefined,
+  categoryFunds: TFund[],
+  unallocatedFund?: TFund,
+  currentWithdrawCategory?: string,
+  preferredFund?: string
+): string {
+  const { namedFundsInAccount, unallocatedInAccount } =
+    getWithdrawFundsForSelectedAccount(accountId, categoryFunds, unallocatedFund);
+
+  if (preferredFund) {
+    const isPrefUnalloc =
+      preferredFund.trim().toLowerCase() === 'general reserves / starting capital';
+    if (
+      (isPrefUnalloc && unallocatedInAccount > 0) ||
+      namedFundsInAccount.some((item) => item.fund.name === preferredFund)
+    ) {
+      return preferredFund;
+    }
+  }
+
+  if (currentWithdrawCategory) {
+    const isCurrUnalloc =
+      currentWithdrawCategory.trim().toLowerCase() === 'general reserves / starting capital';
+    if (namedFundsInAccount.some((item) => item.fund.name === currentWithdrawCategory)) {
+      return currentWithdrawCategory;
+    }
+    if (isCurrUnalloc && unallocatedInAccount > 0) {
+      return 'General Reserves / Starting Capital';
+    }
+  }
+
+  if (namedFundsInAccount.length > 0) {
+    return namedFundsInAccount[0].fund.name;
+  }
+
+  return 'General Reserves / Starting Capital';
+}
+
 export interface FundAccountSliceEntry {
   accountId: string;
   accountName: string;
@@ -1369,6 +1460,12 @@ export function applyFundSliceOutflow(
  * 3. Any Bank Account where earmarked slices exceed the account's physical balance shifts the overflow
  *    to receiving/available Bank Accounts with free unallocated capacity, or caps slices at the account's balance.
  */
+export interface CrossAccountFundSpillover {
+  fromAccountId: string;
+  absorbedByAccountId: string;
+  amount: number;
+}
+
 export function reconcileFundAndAccountSlices(
   rawFunds: ReconcilableFundInput[],
   accounts: {
@@ -1379,12 +1476,43 @@ export function reconcileFundAndAccountSlices(
     balance: number;
   }[],
   totalCapital: number,
-  transfers?: { accountId: string; toAccountId?: string; amount: number }[]
+  transfers?: { accountId: string; toAccountId?: string; amount: number }[],
+  spillovers?: CrossAccountFundSpillover[]
 ): {
   reconciledFunds: ReconciledFundSummary[];
   categorizedNetSum: number;
 } {
   const reconciledFunds: ReconciledFundSummary[] = [];
+
+  // Map: sourceAccountId -> Map<absorbedByAccountId, remainingCredit>
+  const spilloverCredits = new Map<string, Map<string, number>>();
+  const recordSpilloverCredit = (
+    fromAccountId: string,
+    absorbedByAccountId: string,
+    amount: number
+  ) => {
+    if (
+      !fromAccountId ||
+      !absorbedByAccountId ||
+      fromAccountId === absorbedByAccountId ||
+      amount <= 0.005
+    ) {
+      return;
+    }
+    let inner = spilloverCredits.get(fromAccountId);
+    if (!inner) {
+      inner = new Map<string, number>();
+      spilloverCredits.set(fromAccountId, inner);
+    }
+    inner.set(
+      absorbedByAccountId,
+      roundCurrency((inner.get(absorbedByAccountId) || 0) + amount)
+    );
+  };
+
+  (spillovers || []).forEach((s) => {
+    recordSpilloverCredit(s.fromAccountId, s.absorbedByAccountId, s.amount);
+  });
 
   for (const f of rawFunds) {
     if (
@@ -1397,8 +1525,34 @@ export function reconcileFundAndAccountSlices(
 
     const net = Math.max(0, roundCurrency(f.inflow - f.outflow));
 
+    const negativeSlices = Array.from(f.accounts.values())
+      .filter((a) => a.amount < -0.005)
+      .map((a) => ({
+        accountId: a.accountId,
+        deficit: roundCurrency(Math.abs(a.amount)),
+      }));
+
     // Guarantee 1: A zeroed Goal Fund (net <= 0.005) has zero slices in any bank account
     if (net <= 0.005) {
+      if (negativeSlices.length > 0) {
+        const posWhenZeroed = Array.from(f.accounts.values())
+          .filter((a) => a.amount > 0.005)
+          .map((a) => ({
+            accountId: a.accountId,
+            avail: roundCurrency(a.amount),
+          }));
+        for (const neg of negativeSlices) {
+          for (const pos of posWhenZeroed) {
+            if (neg.deficit <= 0.005) break;
+            if (pos.avail <= 0.005 || pos.accountId === neg.accountId) continue;
+            const paired = roundCurrency(Math.min(neg.deficit, pos.avail));
+            recordSpilloverCredit(neg.accountId, pos.accountId, paired);
+            neg.deficit = roundCurrency(neg.deficit - paired);
+            pos.avail = roundCurrency(pos.avail - paired);
+          }
+        }
+      }
+
       reconciledFunds.push({
         id: f.id,
         name: f.name,
@@ -1437,6 +1591,16 @@ export function reconcileFundAndAccountSlices(
         const deduct = roundCurrency(Math.min(positiveSlices[i].amount, excess));
         positiveSlices[i].amount = roundCurrency(positiveSlices[i].amount - deduct);
         excess = roundCurrency(excess - deduct);
+
+        let remToPair = deduct;
+        for (const neg of negativeSlices) {
+          if (remToPair <= 0.005) break;
+          if (neg.deficit <= 0.005 || neg.accountId === positiveSlices[i].accountId) continue;
+          const paired = roundCurrency(Math.min(remToPair, neg.deficit));
+          recordSpilloverCredit(neg.accountId, positiveSlices[i].accountId, paired);
+          neg.deficit = roundCurrency(neg.deficit - paired);
+          remToPair = roundCurrency(remToPair - paired);
+        }
       }
     }
 
@@ -1472,7 +1636,7 @@ export function reconcileFundAndAccountSlices(
     });
   }
 
-  // Guarantee 3: Per-Bank-Account capacity & transfer overflow reconciliation
+  // Guarantee 3: Per-Bank-Account capacity & transfer/spillover overflow reconciliation
   const getUsedInAccount = (accountId: string): number =>
     roundCurrency(
       reconciledFunds.reduce((sum, rf) => {
@@ -1480,6 +1644,38 @@ export function reconcileFundAndAccountSlices(
         return sum + (match ? match.amount : 0);
       }, 0)
     );
+
+  const shiftSliceToTarget = (
+    rf: ReconciledFundSummary,
+    sourceSlice: ReconciledFundAccountSlice,
+    targetAcc: {
+      id: string;
+      name: string;
+      type?: string;
+      color?: string;
+      balance: number;
+    },
+    shiftAmt: number
+  ) => {
+    sourceSlice.amount = roundCurrency(sourceSlice.amount - shiftAmt);
+    const existingTargetSlice = rf.accounts.find(
+      (a) => a.accountId === targetAcc.id
+    );
+    if (existingTargetSlice) {
+      existingTargetSlice.amount = roundCurrency(
+        existingTargetSlice.amount + shiftAmt
+      );
+    } else {
+      rf.accounts.push({
+        accountId: targetAcc.id,
+        accountName: targetAcc.name,
+        accountType: targetAcc.type,
+        accountColor: targetAcc.color || '#10b981',
+        amount: shiftAmt,
+        percentage: 0,
+      });
+    }
+  };
 
   for (const acc of accounts) {
     const accCap = Math.max(0, roundCurrency(acc.balance));
@@ -1495,6 +1691,8 @@ export function reconcileFundAndAccountSlices(
         .map((t) => t.toAccountId!)
     );
 
+    const accSpilloverMap = spilloverCredits.get(acc.id);
+
     for (const rf of reconciledFunds) {
       if (overflow <= 0.005) break;
       const sliceIdx = rf.accounts.findIndex((a) => a.accountId === acc.id);
@@ -1504,46 +1702,60 @@ export function reconcileFundAndAccountSlices(
       let sliceToMove = roundCurrency(Math.min(slice.amount, overflow));
       if (sliceToMove <= 0.005) continue;
 
-      const candidateTargets = accounts
-        .filter((other) => other.id !== acc.id)
-        .map((other) => ({
-          acc: other,
-          free: Math.max(0, roundCurrency(other.balance - getUsedInAccount(other.id))),
-          isTransferTarget: transferTargetIds.has(other.id),
-        }))
-        .filter((c) => c.free > 0.005)
-        .sort((a, b) => {
-          if (a.isTransferTarget !== b.isTransferTarget) {
-            return a.isTransferTarget ? -1 : 1;
-          }
-          return b.free - a.free;
-        });
+      // Pass 1: Direct 1-to-1 swap into the exact Bank Account(s) where the withdrawn Goal Fund was deducted via spillover
+      if (accSpilloverMap && accSpilloverMap.size > 0) {
+        const spilloverTargets = accounts
+          .filter((other) => other.id !== acc.id)
+          .map((other) => ({
+            acc: other,
+            free: Math.max(0, roundCurrency(other.balance - getUsedInAccount(other.id))),
+            credit: roundCurrency(accSpilloverMap.get(other.id) || 0),
+          }))
+          .filter((c) => c.free > 0.005 && c.credit > 0.005)
+          .sort((a, b) => b.credit - a.credit);
 
-      for (const target of candidateTargets) {
-        if (sliceToMove <= 0.005) break;
-        const shiftAmt = roundCurrency(Math.min(sliceToMove, target.free));
-        if (shiftAmt <= 0.005) continue;
-
-        slice.amount = roundCurrency(slice.amount - shiftAmt);
-        sliceToMove = roundCurrency(sliceToMove - shiftAmt);
-        overflow = roundCurrency(overflow - shiftAmt);
-
-        const existingTargetSlice = rf.accounts.find(
-          (a) => a.accountId === target.acc.id
-        );
-        if (existingTargetSlice) {
-          existingTargetSlice.amount = roundCurrency(
-            existingTargetSlice.amount + shiftAmt
+        for (const target of spilloverTargets) {
+          if (sliceToMove <= 0.005) break;
+          const shiftAmt = roundCurrency(
+            Math.min(sliceToMove, target.free, target.credit)
           );
-        } else {
-          rf.accounts.push({
-            accountId: target.acc.id,
-            accountName: target.acc.name,
-            accountType: target.acc.type,
-            accountColor: target.acc.color || '#10b981',
-            amount: shiftAmt,
-            percentage: 0,
+          if (shiftAmt <= 0.005) continue;
+
+          shiftSliceToTarget(rf, slice, target.acc, shiftAmt);
+          sliceToMove = roundCurrency(sliceToMove - shiftAmt);
+          overflow = roundCurrency(overflow - shiftAmt);
+          accSpilloverMap.set(
+            target.acc.id,
+            roundCurrency(target.credit - shiftAmt)
+          );
+        }
+      }
+
+      // Pass 2: If overflow still remains (e.g. withdrawal exceeded the Goal Fund's total balance across all accounts), use Transfer Targets & Unallocated capacity
+      if (sliceToMove > 0.005) {
+        const candidateTargets = accounts
+          .filter((other) => other.id !== acc.id)
+          .map((other) => ({
+            acc: other,
+            free: Math.max(0, roundCurrency(other.balance - getUsedInAccount(other.id))),
+            isTransferTarget: transferTargetIds.has(other.id),
+          }))
+          .filter((c) => c.free > 0.005)
+          .sort((a, b) => {
+            if (a.isTransferTarget !== b.isTransferTarget) {
+              return a.isTransferTarget ? -1 : 1;
+            }
+            return b.free - a.free;
           });
+
+        for (const target of candidateTargets) {
+          if (sliceToMove <= 0.005) break;
+          const shiftAmt = roundCurrency(Math.min(sliceToMove, target.free));
+          if (shiftAmt <= 0.005) continue;
+
+          shiftSliceToTarget(rf, slice, target.acc, shiftAmt);
+          sliceToMove = roundCurrency(sliceToMove - shiftAmt);
+          overflow = roundCurrency(overflow - shiftAmt);
         }
       }
 

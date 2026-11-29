@@ -43,6 +43,8 @@ import {
   resolveDefaultReallocateSourceFund,
   resolveReallocateFundAccountAndAmount,
   getHoldingAccountsForReallocateFund,
+  getWithdrawFundsForSelectedAccount,
+  resolveDefaultWithdrawFundForAccount,
   sortLedgerTransactionsForAggregation,
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
@@ -558,6 +560,11 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
     // 3. Process all ledger transactions in chronological order (inflows -> transfers -> reallocations -> withdrawals on same day)
     const chronologicalTxs = sortLedgerTransactionsForAggregation(ledger.transactions);
     const transferTxs: { accountId: string; toAccountId?: string; amount: number }[] = [];
+    const spilloverTxs: {
+      fromAccountId: string;
+      absorbedByAccountId: string;
+      amount: number;
+    }[] = [];
 
     chronologicalTxs.forEach((tx) => {
       const amt = tx.amount || 0;
@@ -776,7 +783,18 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
 
       if (tx.source === 'withdrawal') {
         fund.outflow = roundCurrency(fund.outflow + amt);
-        applyFundSliceOutflow(fund.accounts, tx.accountId, accName, amt);
+        const deductedSlices = applyFundSliceOutflow(fund.accounts, tx.accountId, accName, amt);
+        if (tx.accountId) {
+          deductedSlices.forEach((d) => {
+            if (d.accountId && d.accountId !== tx.accountId && d.amount > 0.005) {
+              spilloverTxs.push({
+                fromAccountId: tx.accountId,
+                absorbedByAccountId: d.accountId,
+                amount: d.amount,
+              });
+            }
+          });
+        }
       } else {
         fund.inflow = roundCurrency(fund.inflow + amt);
         const currentAcc = fund.accounts.get(tx.accountId) || {
@@ -794,7 +812,8 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
       Array.from(fundMap.values()),
       ledger.accounts,
       totalCapital,
-      transferTxs
+      transferTxs,
+      spilloverTxs
     );
 
     // Unallocated remainder (opening balances or unassigned capital)
@@ -957,31 +976,14 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
     return ledger.transactions.filter((tx) => tx.accountId === accountId || tx.toAccountId === accountId).length;
   };
 
-  const getDefaultFundForAccount = (accountId: string, preferredFund?: string): string => {
-    if (preferredFund) {
-      return preferredFund;
-    }
-    const fundsInAcc = categoryFunds
-      .filter((f) => f.id !== 'fund-general-unallocated')
-      .filter((f) => f.accounts.some((a) => a.accountId === accountId && a.amount > 0));
-    const currentHasBalanceInAcc = fundsInAcc.some((f) => f.name === withdrawCategory);
-    if (currentHasBalanceInAcc) {
-      return withdrawCategory;
-    }
-    const unallocInAcc =
-      unallocatedFund?.accounts.find((a) => a.accountId === accountId)?.amount || 0;
-    if (unallocInAcc > 0 && withdrawCategory === 'General Reserves / Starting Capital') {
-      return 'General Reserves / Starting Capital';
-    }
-    if (fundsInAcc.length > 0) {
-      return fundsInAcc[0].name;
-    }
-    if (unallocInAcc > 0) {
-      return 'General Reserves / Starting Capital';
-    }
-    const firstActiveFund = categoryFunds.find((f) => f.id !== 'fund-general-unallocated' && f.currentBalance > 0);
-    return firstActiveFund ? firstActiveFund.name : 'General Reserves / Starting Capital';
-  };
+  const getDefaultFundForAccount = (accountId: string, preferredFund?: string): string =>
+    resolveDefaultWithdrawFundForAccount(
+      accountId,
+      categoryFunds,
+      unallocatedFund,
+      withdrawCategory,
+      preferredFund
+    );
 
   const handleOpenTransactionModal = (
     mode: 'deposit' | 'withdraw' | 'transfer',
@@ -995,6 +997,12 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
         const targetFundObj = categoryFunds.find((f) => f.name === fundName);
         if (targetFundObj && targetFundObj.accounts.length > 0) {
           targetAccId = targetFundObj.accounts[0].accountId;
+        }
+      } else if (!accountId && !fundName) {
+        const currAcc = ledger.accounts.find((a) => a.id === targetAccId);
+        if (!currAcc || currAcc.balance <= 0) {
+          const fundedAcc = ledger.accounts.find((a) => a.balance > 0);
+          if (fundedAcc) targetAccId = fundedAcc.id;
         }
       }
       if (targetAccId) {
@@ -1121,10 +1129,15 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
     if (isNaN(amountNum) || amountNum <= 0) return;
 
     const acc = ledger.accounts.find((a) => a.id === withdrawAccountId) || ledger.accounts[0];
-    if (acc && amountNum > acc.balance) {
-      alert(`Withdrawal amount cannot exceed account balance (${currencySymbol}${formatNumber(acc.balance)}).`);
+    if (!acc || amountNum > roundCurrency(acc.balance) + 0.005) {
       return;
     }
+    const effectiveCategory = resolveDefaultWithdrawFundForAccount(
+      acc.id,
+      categoryFunds,
+      unallocatedFund,
+      withdrawCategory
+    );
     const { year, period } = parseDateYearAndPeriod(withdrawDate);
 
     onAddTransaction({
@@ -1135,8 +1148,8 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
       accountId: acc.id,
       accountName: acc.name,
       source: 'withdrawal',
-      category: withdrawCategory,
-      note: withdrawNote.trim() || `Withdrawal: ${withdrawCategory}`,
+      category: effectiveCategory,
+      note: withdrawNote.trim() || `Withdrawal: ${effectiveCategory}`,
     });
 
     setWithdrawAmount('');
@@ -1321,13 +1334,13 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
-      {/* PRIMARY TOP-LEVEL VIEW SWITCHER: GOAL FUNDS vs BANK ACCOUNTS */}
-      <div className="bg-white dark:bg-slate-900 p-1.5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
+      {/* PRIMARY TOP-LEVEL VIEW SWITCHER: GOAL FUNDS vs BANK ACCOUNTS (Sticky while scrolling) */}
+      <div className="sticky top-14 sm:top-16 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-1.5 rounded-2xl border border-slate-200/90 dark:border-slate-800/90 shadow-sm transition-all">
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
             onClick={() => setActiveTab('sinking_funds')}
-            className={`min-h-[48px] px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between gap-2 cursor-pointer ${
+            className={`min-h-[44px] sm:min-h-[48px] px-3 py-1.5 sm:py-2 rounded-xl text-left transition-all flex items-center justify-between gap-2 cursor-pointer ${
               activeTab === 'sinking_funds'
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1368,7 +1381,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('accounts')}
-            className={`min-h-[48px] px-3 py-2 rounded-xl text-left transition-all flex items-center justify-between gap-2 cursor-pointer ${
+            className={`min-h-[44px] sm:min-h-[48px] px-3 py-1.5 sm:py-2 rounded-xl text-left transition-all flex items-center justify-between gap-2 cursor-pointer ${
               activeTab === 'accounts'
                 ? 'bg-indigo-600 text-white shadow-xs'
                 : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -2730,7 +2743,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                 {(() => {
                   const selAcc = ledger.accounts.find((a) => a.id === withdrawAccountId) || ledger.accounts[0];
                   const wAmt = parseFloat(withdrawAmount) || 0;
-                  if (!selAcc || wAmt <= selAcc.balance) return null;
+                  if (!selAcc || wAmt <= roundCurrency(selAcc.balance) + 0.005) return null;
                   return (
                     <div className="p-2 bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center gap-2">
                       <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
@@ -2748,13 +2761,20 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                         Deduct From Goal Fund
                       </label>
                       {(() => {
+                        const selAcc = ledger.accounts.find((a) => a.id === withdrawAccountId) || ledger.accounts[0];
+                        const effectiveWithdrawCategory = resolveDefaultWithdrawFundForAccount(
+                          selAcc?.id,
+                          categoryFunds,
+                          unallocatedFund,
+                          withdrawCategory
+                        );
                         const isGeneral =
-                          withdrawCategory.trim().toLowerCase() === 'general reserves / starting capital';
+                          effectiveWithdrawCategory.trim().toLowerCase() === 'general reserves / starting capital';
                         const selectedFundObj = isGeneral
                           ? unallocatedFund
-                          : categoryFunds.find((f) => f.name === withdrawCategory);
+                          : categoryFunds.find((f) => f.name === effectiveWithdrawCategory);
                         const inSelectedAcc =
-                          selectedFundObj?.accounts.find((a) => a.accountId === withdrawAccountId)?.amount ?? 0;
+                          selectedFundObj?.accounts.find((a) => a.accountId === selAcc?.id)?.amount ?? 0;
                         const maxFundAmt = inSelectedAcc > 0 ? inSelectedAcc : selectedFundObj?.currentBalance ?? 0;
                         if (maxFundAmt <= 0) return null;
                         return (
@@ -2771,51 +2791,30 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     {(() => {
                       const selAcc = ledger.accounts.find((a) => a.id === withdrawAccountId) || ledger.accounts[0];
                       const accLabel = selAcc ? selAcc.name : 'Selected Account';
-                      const namedFunds = categoryFunds.filter((f) => f.id !== 'fund-general-unallocated');
-                      const fundsInSelectedBank = namedFunds
-                        .map((f) => {
-                          const slice = f.accounts.find((a) => a.accountId === selAcc?.id);
-                          return { fund: f, inBankAmount: slice?.amount || 0 };
-                        })
-                        .filter((item) => item.inBankAmount > 0);
-
-                      const unallocInSelectedBank =
-                        unallocatedFund?.accounts.find((a) => a.accountId === selAcc?.id)?.amount || 0;
-                      const totalUnalloc = unallocatedFund?.currentBalance || 0;
-
-                      const otherFunds = namedFunds.filter(
-                        (f) => !fundsInSelectedBank.some((inBank) => inBank.fund.id === f.id)
+                      const {
+                        namedFundsInAccount: fundsInSelectedBank,
+                        unallocatedInAccount: unallocInSelectedBank,
+                        hasFundsInSelectedBank,
+                      } = getWithdrawFundsForSelectedAccount(
+                        selAcc?.id,
+                        categoryFunds,
+                        unallocatedFund
                       );
-
-                      const extraTemplateNames = allKnownGoalFundNames.filter(
-                        (name) =>
-                          name.trim().toLowerCase() !== 'general reserves / starting capital' &&
-                          !namedFunds.some((nf) => nf.name.toLowerCase() === name.trim().toLowerCase())
+                      const effectiveWithdrawCategory = resolveDefaultWithdrawFundForAccount(
+                        selAcc?.id,
+                        categoryFunds,
+                        unallocatedFund,
+                        withdrawCategory
                       );
 
                       return (
                         <CustomSelect
-                          value={withdrawCategory}
-                          onChange={(e) => {
-                            const nextCat = e.target.value;
-                            setWithdrawCategory(nextCat);
-                            const isNextGeneral =
-                              nextCat.trim().toLowerCase() === 'general reserves / starting capital';
-                            const nextFundObj = isNextGeneral
-                              ? unallocatedFund
-                              : categoryFunds.find((f) => f.name === nextCat);
-                            if (nextFundObj && nextFundObj.accounts.length > 0) {
-                              const heldInCurr =
-                                nextFundObj.accounts.find((a) => a.accountId === withdrawAccountId)?.amount || 0;
-                              if (heldInCurr <= 0 && nextFundObj.accounts[0].amount > 0) {
-                                setWithdrawAccountId(nextFundObj.accounts[0].accountId);
-                              }
-                            }
-                          }}
+                          value={effectiveWithdrawCategory}
+                          onChange={(e) => setWithdrawCategory(e.target.value)}
                           className="w-full min-w-0 h-8 sm:h-9 px-2 sm:px-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-[11px] sm:text-xs font-medium text-slate-900 dark:text-white outline-none"
                         >
-                          {(fundsInSelectedBank.length > 0 || unallocInSelectedBank > 0) && (
-                            <optgroup label={`Funds Held in ${accLabel}`}>
+                          {hasFundsInSelectedBank ? (
+                            <>
                               {fundsInSelectedBank.map(({ fund, inBankAmount }) => (
                                 <option key={fund.id} value={fund.name}>
                                   {fund.name} ({currencySymbol}{formatNumber(inBankAmount)} in {accLabel})
@@ -2826,26 +2825,12 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                                   General Reserves / Unallocated ({currencySymbol}{formatNumber(unallocInSelectedBank)} in {accLabel})
                                 </option>
                               )}
-                            </optgroup>
+                            </>
+                          ) : (
+                            <option value="General Reserves / Starting Capital">
+                              No available funds in {accLabel} ({currencySymbol}0)
+                            </option>
                           )}
-
-                          <optgroup label="Other Goal Funds (Total Balance)">
-                            {unallocInSelectedBank <= 0 && (
-                              <option value="General Reserves / Starting Capital">
-                                General Reserves / Unallocated ({currencySymbol}{formatNumber(totalUnalloc)} total)
-                              </option>
-                            )}
-                            {otherFunds.map((f) => (
-                              <option key={f.id} value={f.name}>
-                                {f.name} ({currencySymbol}{formatNumber(f.currentBalance)} total)
-                              </option>
-                            ))}
-                            {extraTemplateNames.map((name) => (
-                              <option key={name} value={name}>
-                                {name} ({currencySymbol}0)
-                              </option>
-                            ))}
-                          </optgroup>
                         </CustomSelect>
                       );
                     })()}
@@ -2871,11 +2856,17 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                 {(() => {
                   const selAcc = ledger.accounts.find((a) => a.id === withdrawAccountId) || ledger.accounts[0];
                   const wAmt = parseFloat(withdrawAmount) || 0;
+                  const effectiveWithdrawCategory = resolveDefaultWithdrawFundForAccount(
+                    selAcc?.id,
+                    categoryFunds,
+                    unallocatedFund,
+                    withdrawCategory
+                  );
                   const isGeneral =
-                    withdrawCategory.trim().toLowerCase() === 'general reserves / starting capital';
+                    effectiveWithdrawCategory.trim().toLowerCase() === 'general reserves / starting capital';
                   const selectedFundObj = isGeneral
                     ? unallocatedFund
-                    : categoryFunds.find((f) => f.name === withdrawCategory);
+                    : categoryFunds.find((f) => f.name === effectiveWithdrawCategory);
                   const fundBalanceBefore = selectedFundObj?.currentBalance || 0;
                   const fundInBankBefore =
                     selectedFundObj?.accounts.find((a) => a.accountId === selAcc?.id)?.amount || 0;
@@ -2884,7 +2875,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                   const fundBalanceAfter = Math.max(0, fundBalanceBefore - wAmt);
                   const displayFundName = isGeneral
                     ? 'General Reserves (Unallocated)'
-                    : withdrawCategory;
+                    : effectiveWithdrawCategory;
 
                   return (
                     <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 space-y-1.5 text-[11px]">
@@ -2970,7 +2961,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     disabled={(() => {
                       const selAcc = ledger.accounts.find((a) => a.id === withdrawAccountId) || ledger.accounts[0];
                       const wAmt = parseFloat(withdrawAmount) || 0;
-                      return !selAcc || wAmt <= 0 || wAmt > selAcc.balance;
+                      return !selAcc || wAmt <= 0 || wAmt > roundCurrency(selAcc.balance) + 0.005;
                     })()}
                     className="h-8 sm:h-9 px-4 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-xl flex items-center gap-1.5 cursor-pointer shadow-xs"
                   >
@@ -4263,6 +4254,22 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                   className="w-full h-8 sm:h-9 px-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-white outline-none"
                 />
               </div>
+              {(() => {
+                if (editingTx.source !== 'reallocation') return null;
+                const resolvedFrom =
+                  (editTxCategory === '__custom__' ? editTxCustomCategory.trim() : editTxCategory.trim()) ||
+                  'General Reserves / Starting Capital';
+                const resolvedTo =
+                  (editTxToCategory === '__custom__' ? editTxCustomToCategory.trim() : editTxToCategory.trim()) ||
+                  'General Reserves / Starting Capital';
+                if (resolvedFrom.toLowerCase() !== resolvedTo.toLowerCase()) return null;
+                return (
+                  <div className="p-2 bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                    <span>Source and destination Goal Funds must be different.</span>
+                  </div>
+                );
+              })()}
               <div className="pt-2 flex justify-end gap-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -4273,7 +4280,24 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="h-8 sm:h-9 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl cursor-pointer shadow-xs"
+                  disabled={(() => {
+                    const amt = parseFloat(editTxAmount);
+                    if (isNaN(amt) || amt <= 0) return true;
+                    if (editingTx.source === 'transfer' && editTxAccountId === editTxToAccountId) {
+                      return true;
+                    }
+                    if (editingTx.source === 'reallocation') {
+                      const resolvedFrom =
+                        (editTxCategory === '__custom__' ? editTxCustomCategory.trim() : editTxCategory.trim()) ||
+                        'General Reserves / Starting Capital';
+                      const resolvedTo =
+                        (editTxToCategory === '__custom__' ? editTxCustomToCategory.trim() : editTxToCategory.trim()) ||
+                        'General Reserves / Starting Capital';
+                      if (resolvedFrom.toLowerCase() === resolvedTo.toLowerCase()) return true;
+                    }
+                    return false;
+                  })()}
+                  className="h-8 sm:h-9 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-xl cursor-pointer shadow-xs"
                 >
                   Save Changes
                 </button>

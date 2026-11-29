@@ -11,6 +11,7 @@ import {
   BudgetItemTemplate,
   LoanRecord,
   LoanPayment,
+  APP_VERSION,
 } from '../types/finance';
 import {
   getBudgetFileName,
@@ -487,7 +488,7 @@ export class FinanceStorageService {
       isDefaultStarterData: profile.isDefaultStarterData,
     });
     const fullData: BudgetTemplateData = {
-      version: profile.version || '1.0.0',
+      version: profile.version || APP_VERSION,
       lastUpdated: isStarterTpl ? DEFAULT_STARTER_EPOCH : profile.lastUpdated || new Date().toISOString(),
       isPersonalizedTemplate: Boolean(profile.isPersonalizedTemplate && cleanedTemplates.length > 0),
       isDefaultStarterData: isStarterTpl,
@@ -532,7 +533,7 @@ export class FinanceStorageService {
     if (saved) {
       const isStarter = isDefaultStarterTemplateData(saved);
       return {
-        version: saved.version || '1.0.0',
+        version: saved.version || APP_VERSION,
         lastUpdated: isStarter
           ? DEFAULT_STARTER_EPOCH
           : saved.lastUpdated || fallbackBudget?.lastUpdated || new Date().toISOString(),
@@ -554,7 +555,7 @@ export class FinanceStorageService {
         isDefaultStarterData: fallbackBudget.isDefaultStarterData,
       });
       return {
-        version: '1.0.0',
+        version: APP_VERSION,
         lastUpdated: isStarter ? DEFAULT_STARTER_EPOCH : fallbackBudget.lastUpdated || new Date().toISOString(),
         isPersonalizedTemplate: Boolean(fallbackBudget.isPersonalizedTemplate && cleanedFallback.length > 0),
         isDefaultStarterData: isStarter,
@@ -568,7 +569,7 @@ export class FinanceStorageService {
     }
 
     return {
-      version: '1.0.0',
+      version: APP_VERSION,
       lastUpdated: DEFAULT_STARTER_EPOCH,
       isPersonalizedTemplate: false,
       isDefaultStarterData: true,
@@ -616,7 +617,7 @@ export class FinanceStorageService {
 
     FinanceStorageService.saveUserTemplateProfile(
       {
-        version: templateData.version || '1.0.0',
+        version: templateData.version || APP_VERSION,
         lastUpdated: templateData.lastUpdated || new Date().toISOString(),
         customCategories: normalizedCategories,
         itemTemplates: normalizedTemplates,
@@ -1136,6 +1137,7 @@ export class FinanceStorageService {
     }
   ): void {
     const isStarter = Boolean(options?.isDefaultStarter);
+    budget.version = APP_VERSION;
     budget.isDefaultStarterData = isStarter;
     budget.lastUpdated = isStarter
       ? DEFAULT_STARTER_EPOCH
@@ -1146,6 +1148,7 @@ export class FinanceStorageService {
     if (!options?.skipTemplateProfileUpdate && budget.customCategories && Array.isArray(budget.itemTemplates)) {
       FinanceStorageService.saveUserTemplateProfile(
         {
+          version: APP_VERSION,
           lastUpdated: budget.lastUpdated,
           customCategories: budget.customCategories,
           itemTemplates: budget.itemTemplates,
@@ -1482,6 +1485,7 @@ export class FinanceStorageService {
     options?: { isDefaultStarter?: boolean; preserveTimestamp?: boolean; skipFirestoreWrite?: boolean }
   ): void {
     const isStarter = Boolean(options?.isDefaultStarter);
+    ledger.version = APP_VERSION;
     ledger.isDefaultStarterData = isStarter;
     ledger.lastUpdated = isStarter
       ? DEFAULT_STARTER_EPOCH
@@ -3579,7 +3583,7 @@ export class FinanceStorageService {
       ...templateData,
       itemTemplates: cleanedTemplates,
       isPersonalizedTemplate: Boolean(templateData.isPersonalizedTemplate && cleanedTemplates.length > 0),
-      version: templateData.version || '1.0.0',
+      version: templateData.version || APP_VERSION,
       lastUpdated: templateData.lastUpdated || new Date().toISOString(),
     };
     const result = await saveJsonToDrive(accessToken, BUDGET_TEMPLATE_FILE_NAME, payload, fileId);
@@ -3598,7 +3602,7 @@ export class FinanceStorageService {
     const raw = await downloadJsonFile<BudgetTemplateData>(accessToken, file.id);
     const cleanedTemplates = stripDefaultStarterTemplates(raw.itemTemplates);
     const normalized: BudgetTemplateData = {
-      version: raw.version || '1.0.0',
+      version: raw.version || APP_VERSION,
       lastUpdated: raw.lastUpdated || file.modifiedTime || new Date().toISOString(),
       isPersonalizedTemplate: Boolean((raw.isPersonalizedTemplate ?? true) && cleanedTemplates.length > 0),
       isDefaultStarterData: Boolean(raw.isDefaultStarterData),

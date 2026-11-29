@@ -45,17 +45,55 @@ export interface SheetParseResult {
   suggestedMapping: UniversalColumnMapping;
 }
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const MAX_SPREADSHEET_ROWS = 5000;
+export const MAX_SPREADSHEET_COLS = 50;
+export const MAX_CELL_STRING_LENGTH = 500;
+
+/**
+ * Sanitizes an untrusted spreadsheet cell string: caps length to prevent ReDoS
+ * and neutralizes prototype-pollution property names.
+ */
+export const sanitizeSpreadsheetCell = (val: unknown): string => {
+  if (val === null || val === undefined) return '';
+  const str = String(val).trim().slice(0, MAX_CELL_STRING_LENGTH);
+  if (FORBIDDEN_PROTO_KEYS.has(str.toLowerCase())) return '';
+  return str;
+};
+
+/**
+ * Bounds and sanitizes a 2D array of spreadsheet rows before analysis or parsing.
+ */
+export const sanitizeSpreadsheetRows = (
+  rows: unknown[][],
+  maxRows: number = MAX_SPREADSHEET_ROWS,
+  maxCols: number = MAX_SPREADSHEET_COLS
+): unknown[][] => {
+  if (!Array.isArray(rows)) return [];
+  const boundedRows = rows.slice(0, maxRows);
+  return boundedRows.map((row) => {
+    if (!Array.isArray(row)) return [];
+    return row.slice(0, maxCols).map((cell) => {
+      if (typeof cell === 'number') return Number.isFinite(cell) ? cell : 0;
+      if (typeof cell === 'string') return sanitizeSpreadsheetCell(cell);
+      if (cell === null || cell === undefined) return '';
+      return sanitizeSpreadsheetCell(cell);
+    });
+  });
+};
+
 export const parseCurrencyNumber = (val: unknown): number => {
-  if (typeof val === 'number') return isNaN(val) ? 0 : val;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
   if (typeof val !== 'string') return 0;
-  const trimmed = val.trim();
+  const trimmed = val.trim().slice(0, 120);
   if (!trimmed || trimmed === '-' || trimmed === '—') return 0;
   const isNegative =
     (trimmed.startsWith('(') && trimmed.endsWith(')')) ||
-    /^-|^[^\d-]*-\s*\d/.test(trimmed);
+    trimmed.startsWith('-') ||
+    /^[^0-9-]{0,12}-\s*\d/.test(trimmed);
   const cleaned = trimmed.replace(/[^0-9.]/g, '');
   const num = parseFloat(cleaned);
-  if (isNaN(num)) return 0;
+  if (!Number.isFinite(num)) return 0;
   return isNegative ? -num : num;
 };
 
@@ -569,7 +607,9 @@ export const detectUniversalColumnMapping = (
     for (const col of columns) {
       if (col.index === dateCol || col.index === typeCol || col.index === categoryCol) continue;
       const numVal = parseCurrencyNumber(col.sampleValue);
-      const looksNumeric = numVal !== 0 && /^[$₱€£¥\s()-]*[\d,]+(\.\d+)?[)\s]*$/.test(col.sampleValue.trim());
+      const boundedSample = col.sampleValue.trim().slice(0, 80);
+      const looksNumeric =
+        numVal !== 0 && /^[$₱€£¥\s()-]{0,10}[\d,]+(\.\d+)?[)\s]{0,10}$/.test(boundedSample);
       if (looksNumeric && actualCol === -1 && col.index !== estimatedCol) {
         actualCol = col.index;
       } else if (!looksNumeric && itemCol === -1) {
@@ -792,10 +832,11 @@ export const parseUniversalRowsToEntries = (
  * Master entry point to analyze a worksheet and return detected mode, columns, mapping, and parsed entries.
  */
 export const analyzeAndParseWorksheet = (
-  rows: unknown[][],
+  rawRows: unknown[][],
   year: number,
   period: string
 ): SheetParseResult => {
+  const rows = sanitizeSpreadsheetRows(rawRows);
   const { columns, mapping } = detectUniversalColumnMapping(rows);
   const structuredCheck = isStructuredBudgetSheet(rows);
 

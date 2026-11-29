@@ -583,33 +583,38 @@ provider.setCustomParameters({
 });
 
 let isSigningIn = false;
-const TOKEN_STORAGE_KEY = 'capitalflow_drive_access_token';
-const TOKEN_TIME_STORAGE_KEY = 'capitalflow_drive_token_time';
+const LEGACY_TOKEN_STORAGE_KEY = 'capitalflow_drive_access_token';
+const LEGACY_TOKEN_TIME_STORAGE_KEY = 'capitalflow_drive_token_time';
 
 // Google OAuth access tokens expire after 1 hour (3600s). Treat as expired at 55 minutes (3300s)
 const TOKEN_MAX_AGE_MS = 55 * 60 * 1000;
 
-let cachedAccessToken: string | null = (() => {
-  try {
-    return typeof sessionStorage !== 'undefined'
-      ? sessionStorage.getItem(TOKEN_STORAGE_KEY)
-      : null;
-  } catch {
-    return null;
-  }
-})();
+// Hold OAuth bearer token strictly in JS memory (never persisted to sessionStorage or localStorage)
+let cachedAccessToken: string | null = null;
+let tokenAcquiredAt: number | null = null;
 
-let tokenAcquiredAt: number | null = (() => {
+const scrubLegacyStoredOAuthTokens = () => {
   try {
-    const raw =
-      typeof sessionStorage !== 'undefined'
-        ? sessionStorage.getItem(TOKEN_TIME_STORAGE_KEY)
-        : null;
-    return raw ? parseInt(raw, 10) : null;
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(LEGACY_TOKEN_TIME_STORAGE_KEY);
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_TOKEN_TIME_STORAGE_KEY);
+    }
   } catch {
-    return null;
+    // Ignore storage errors
   }
-})();
+};
+
+scrubLegacyStoredOAuthTokens();
+
+export const setInMemoryAccessTokenForTest = (token: string | null, acquiredAt: number | null = Date.now()) => {
+  cachedAccessToken = token;
+  tokenAcquiredAt = token ? acquiredAt : null;
+  scrubLegacyStoredOAuthTokens();
+};
 
 export const isDriveTokenExpired = (): boolean => {
   if (!cachedAccessToken) return true;
@@ -620,14 +625,7 @@ export const isDriveTokenExpired = (): boolean => {
 export const clearCachedToken = () => {
   cachedAccessToken = null;
   tokenAcquiredAt = null;
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-      sessionStorage.removeItem(TOKEN_TIME_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors
-  }
+  scrubLegacyStoredOAuthTokens();
 };
 
 export const initAuth = (
@@ -661,12 +659,7 @@ export const googleSignIn = async (): Promise<{
     if (credential?.accessToken) {
       cachedAccessToken = credential.accessToken;
       tokenAcquiredAt = Date.now();
-      try {
-        sessionStorage.setItem(TOKEN_STORAGE_KEY, cachedAccessToken);
-        sessionStorage.setItem(TOKEN_TIME_STORAGE_KEY, String(tokenAcquiredAt));
-      } catch {
-        // Ignore storage errors
-      }
+      scrubLegacyStoredOAuthTokens();
     }
     return { user: result.user, accessToken: cachedAccessToken };
   } catch (error: any) {

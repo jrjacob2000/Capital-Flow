@@ -1,4 +1,4 @@
-import { YearBudgetData, SavingsLedgerData, BudgetEntry, SavingsAccount, SavingsTransaction, BudgetItemTemplate, EntryFrequency } from '../types/finance';
+import { YearBudgetData, SavingsLedgerData, BudgetEntry, SavingsAccount, SavingsTransaction, BudgetItemTemplate, EntryFrequency, APP_VERSION } from '../types/finance';
 
 export const DEFAULT_SAVINGS_ACCOUNTS: SavingsAccount[] = [
   {
@@ -1293,7 +1293,7 @@ export function createEmptyYearBudget(
 
   return {
     year,
-    version: '1.0',
+    version: APP_VERSION,
     lastUpdated: isDefaultData ? DEFAULT_STARTER_EPOCH : new Date().toISOString(),
     entryMode: 'monthly',
     currency: '₱',
@@ -1312,7 +1312,7 @@ export function generateInitial2026Budget(): YearBudgetData {
 
 export function generateInitialSavingsLedger(_initial2026Budget?: YearBudgetData): SavingsLedgerData {
   return {
-    version: '1.0',
+    version: APP_VERSION,
     lastUpdated: DEFAULT_STARTER_EPOCH,
     currency: '₱',
     initialCapital: 0,

@@ -22,6 +22,8 @@ import {
   parseUniversalRowsToEntries,
   isStructuredBudgetSheet,
   downloadSampleExcelTemplate,
+  sanitizeSpreadsheetRows,
+  MAX_SPREADSHEET_ROWS,
 } from '../utils/excelImportParser';
 import { CustomSelect } from './CustomSelect';
 
@@ -80,10 +82,20 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   if (!isOpen) return null;
 
   const loadAndAnalyzeSheet = (wb: XLSX.WorkBook, sheetName: string, period: string) => {
+    if (
+      !sheetName ||
+      sheetName === '__proto__' ||
+      sheetName === 'constructor' ||
+      sheetName === 'prototype' ||
+      !Object.prototype.hasOwnProperty.call(wb.Sheets, sheetName)
+    ) {
+      return;
+    }
     const ws = wb.Sheets[sheetName];
     if (!ws) return;
 
-    const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+    const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+    const rows = sanitizeSpreadsheetRows(rawRows);
     setSheetRows(rows);
 
     const structuredInfo = isStructuredBudgetSheet(rows);
@@ -147,7 +159,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
 
     try {
       const buffer = await file.arrayBuffer();
-      const wb = XLSX.read(buffer, { type: 'array' });
+      const wb = XLSX.read(buffer, { type: 'array', sheetRows: MAX_SPREADSHEET_ROWS });
       setWorkbook(wb);
       setSheetNames(wb.SheetNames);
 

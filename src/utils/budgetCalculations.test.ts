@@ -33,6 +33,8 @@ import {
   resolveDefaultReallocateSourceFund,
   resolveReallocateFundAccountAndAmount,
   getHoldingAccountsForReallocateFund,
+  getWithdrawFundsForSelectedAccount,
+  resolveDefaultWithdrawFundForAccount,
   sortLedgerTransactionsForAggregation,
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
@@ -57,6 +59,9 @@ import {
   parseCurrencyNumber,
   buildSampleTemplateRows,
   buildSampleTemplateWorkbook,
+  sanitizeSpreadsheetCell,
+  sanitizeSpreadsheetRows,
+  MAX_CELL_STRING_LENGTH,
 } from './excelImportParser';
 import {
   getBrowserEnvironmentInfo,
@@ -67,6 +72,10 @@ import {
   isDevelopmentEnvironment,
   resolveFirebaseEnvironmentConfig,
   sanitizeErrorForLog,
+  getAccessToken,
+  clearCachedToken,
+  isDriveTokenExpired,
+  setInMemoryAccessTokenForTest,
 } from '../services/firebase';
 import { BudgetEntry, BudgetItemTemplate, LoanRecord, SavingsLedgerData, YearBudgetData } from '../types/finance';
 
@@ -5606,6 +5615,149 @@ describe('43. Bank Account Card Earmarked Fund Edge Cases (Zeroed Fund & Cross-A
       ['budget_sync', 'transfer', 'reallocation', 'withdrawal']
     );
   });
+
+  it('swaps displaced earmarked funds directly into the account where the withdrawn Goal Fund absorbed the spillover before touching Unallocated in other accounts', () => {
+    // GCash initially had 4,000 (2,500 Fund A + 1,500 Fund B). After a 3,000 withdrawal from Fund A on GCash, GCash balance is 1,000.
+    // BPI has 1,000 physical balance (all 1,000 in Fund A, 0 Unallocated).
+    // SeaBank has 5,000 physical balance (all 5,000 Unallocated).
+    const accounts = [
+      { id: 'acc-gcash', name: 'GCash', balance: 1000, color: '#3b82f6' },
+      { id: 'acc-bpi', name: 'BPI', balance: 1000, color: '#10b981' },
+      { id: 'acc-seabank', name: 'SeaBank', balance: 5000, color: '#f59e0b' },
+    ];
+
+    const fundASlices = new Map([
+      ['acc-gcash', { accountId: 'acc-gcash', accountName: 'GCash', amount: 2500 }],
+      ['acc-bpi', { accountId: 'acc-bpi', accountName: 'BPI', amount: 1000 }],
+    ]);
+    const fundBSlices = new Map([
+      ['acc-gcash', { accountId: 'acc-gcash', accountName: 'GCash', amount: 1500 }],
+    ]);
+
+    // Withdraw 3,000 from Fund A on GCash: takes 2,500 from GCash and spills over 500 to BPI
+    const deducted = applyFundSliceOutflow(fundASlices, 'acc-gcash', 'GCash', 3000);
+    const spillovers = deducted
+      .filter((d) => d.accountId !== 'acc-gcash' && d.amount > 0)
+      .map((d) => ({
+        fromAccountId: 'acc-gcash',
+        absorbedByAccountId: d.accountId,
+        amount: d.amount,
+      }));
+
+    const { reconciledFunds, categorizedNetSum } = reconcileFundAndAccountSlices(
+      [
+        {
+          id: 'fund-a',
+          name: 'Custom Alpha Fund',
+          category: 'Short-Term & General Savings',
+          color: '#10b981',
+          inflow: 3500,
+          outflow: 3000,
+          accounts: fundASlices,
+          txCount: 3,
+        },
+        {
+          id: 'fund-b',
+          name: 'Custom Beta Fund',
+          category: 'Emergency & Safety Net',
+          color: '#6366f1',
+          inflow: 1500,
+          outflow: 0,
+          accounts: fundBSlices,
+          txCount: 1,
+        },
+      ],
+      accounts,
+      7000,
+      [],
+      spillovers
+    );
+
+    const fundA = reconciledFunds.find((f) => f.name === 'Custom Alpha Fund')!;
+    const fundB = reconciledFunds.find((f) => f.name === 'Custom Beta Fund')!;
+
+    // Fund A is reduced by 3,000 -> 500 remaining in BPI (0 in GCash)
+    assert.equal(fundA.currentBalance, 500);
+    assert.deepEqual(
+      fundA.accounts.map((a) => ({ accountId: a.accountId, amount: a.amount })),
+      [{ accountId: 'acc-bpi', amount: 500 }]
+    );
+
+    // Fund B stays at 1,500 -> 1,000 in GCash + 500 swapped directly into BPI (SeaBank's 5,000 Unallocated is untouched!)
+    assert.equal(fundB.currentBalance, 1500);
+    assert.deepEqual(
+      fundB.accounts.map((a) => ({ accountId: a.accountId, amount: a.amount })),
+      [
+        { accountId: 'acc-gcash', amount: 1000 },
+        { accountId: 'acc-bpi', amount: 500 },
+      ]
+    );
+    assert.equal(categorizedNetSum, 2000);
+  });
+
+  it('handles combined Pass 1 (spillover holding account) and Pass 2 (Unallocated fallback) when a withdrawal exceeds the fund across all holding accounts', () => {
+    // GCash had 4,000 (2,500 Fund A + 1,500 Fund B). User withdraws 3,200 from Fund A on GCash -> GCash balance left is 800.
+    // BPI has 300 in Fund A (so Fund A only had 2,800 total across GCash + BPI).
+    // SeaBank has 5,000 Unallocated.
+    const accounts = [
+      { id: 'acc-gcash', name: 'GCash', balance: 800, color: '#3b82f6' },
+      { id: 'acc-bpi', name: 'BPI', balance: 300, color: '#10b981' },
+      { id: 'acc-seabank', name: 'SeaBank', balance: 5000, color: '#f59e0b' },
+    ];
+
+    // Even if BPI's 300 inflow was recorded after the withdrawal (leaving -700 on GCash and +300 on BPI, net = 0):
+    const fundASlices = new Map([
+      ['acc-gcash', { accountId: 'acc-gcash', accountName: 'GCash', amount: -700 }],
+      ['acc-bpi', { accountId: 'acc-bpi', accountName: 'BPI', amount: 300 }],
+    ]);
+    const fundBSlices = new Map([
+      ['acc-gcash', { accountId: 'acc-gcash', accountName: 'GCash', amount: 1500 }],
+    ]);
+
+    const { reconciledFunds } = reconcileFundAndAccountSlices(
+      [
+        {
+          id: 'fund-a',
+          name: 'Custom Alpha Fund',
+          category: 'Short-Term & General Savings',
+          color: '#10b981',
+          inflow: 2800,
+          outflow: 3200,
+          accounts: fundASlices,
+          txCount: 3,
+        },
+        {
+          id: 'fund-b',
+          name: 'Custom Beta Fund',
+          category: 'Emergency & Safety Net',
+          color: '#6366f1',
+          inflow: 1500,
+          outflow: 0,
+          accounts: fundBSlices,
+          txCount: 1,
+        },
+      ],
+      accounts,
+      6100
+    );
+
+    const fundA = reconciledFunds.find((f) => f.name === 'Custom Alpha Fund')!;
+    const fundB = reconciledFunds.find((f) => f.name === 'Custom Beta Fund')!;
+
+    assert.equal(fundA.currentBalance, 0);
+    assert.deepEqual(fundA.accounts, []);
+
+    // Fund B (1,500) keeps 800 in GCash, swaps 300 into BPI (Pass 1 spillover credit), and shifts remaining 400 into SeaBank Unallocated (Pass 2)
+    assert.equal(fundB.currentBalance, 1500);
+    assert.deepEqual(
+      fundB.accounts.map((a) => ({ accountId: a.accountId, amount: a.amount })),
+      [
+        { accountId: 'acc-gcash', amount: 800 },
+        { accountId: 'acc-seabank', amount: 400 },
+        { accountId: 'acc-bpi', amount: 300 },
+      ]
+    );
+  });
 });
 
 describe('44. Ledger Transaction Mutation Running Totals & Budget Synchronization Edge Cases', () => {
@@ -5762,6 +5914,169 @@ describe('44. Ledger Transaction Mutation Running Totals & Budget Synchronizatio
   });
 });
 
+describe('45. Withdraw Modal Strict Bank-Account Fund Filtering & Default Fund Resolution', () => {
+  const sampleCategoryFunds = [
+    {
+      id: 'fund-1',
+      name: 'Gen Fund',
+      currentBalance: 3500,
+      accounts: [
+        { accountId: 'acc-gcash', amount: 2500 },
+        { accountId: 'acc-bpi', amount: 1000 },
+      ],
+    },
+    {
+      id: 'fund-2',
+      name: 'E-Fund',
+      currentBalance: 1500,
+      accounts: [{ accountId: 'acc-gcash', amount: 1500 }],
+    },
+    {
+      id: 'fund-3',
+      name: 'Travel Fund',
+      currentBalance: 4000,
+      accounts: [{ accountId: 'acc-seabank', amount: 4000 }],
+    },
+    {
+      id: 'fund-general-unallocated',
+      name: 'General Reserves / Starting Capital',
+      currentBalance: 2000,
+      accounts: [{ accountId: 'acc-bpi', amount: 2000 }],
+    },
+  ];
+  const sampleUnallocated = sampleCategoryFunds.find(
+    (f) => f.id === 'fund-general-unallocated'
+  );
 
+  it('strictly filters Withdraw modal Goal Funds to only those holding a positive balance in the selected Bank Account', () => {
+    // 1. Selecting GCash: holds Gen Fund (2,500) and E-Fund (1,500), 0 Travel Fund, 0 Unallocated
+    const gcashResult = getWithdrawFundsForSelectedAccount(
+      'acc-gcash',
+      sampleCategoryFunds,
+      sampleUnallocated
+    );
+    assert.equal(gcashResult.hasFundsInSelectedBank, true);
+    assert.equal(gcashResult.unallocatedInAccount, 0);
+    assert.deepEqual(
+      gcashResult.namedFundsInAccount.map((item) => ({
+        name: item.fund.name,
+        amount: item.inBankAmount,
+      })),
+      [
+        { name: 'Gen Fund', amount: 2500 },
+        { name: 'E-Fund', amount: 1500 },
+      ]
+    );
 
+    // 2. Selecting BPI: holds Gen Fund (1,000) and Unallocated (2,000), 0 E-Fund, 0 Travel Fund
+    const bpiResult = getWithdrawFundsForSelectedAccount(
+      'acc-bpi',
+      sampleCategoryFunds,
+      sampleUnallocated
+    );
+    assert.equal(bpiResult.hasFundsInSelectedBank, true);
+    assert.equal(bpiResult.unallocatedInAccount, 2000);
+    assert.deepEqual(
+      bpiResult.namedFundsInAccount.map((item) => ({
+        name: item.fund.name,
+        amount: item.inBankAmount,
+      })),
+      [{ name: 'Gen Fund', amount: 1000 }]
+    );
+
+    // 3. Selecting an empty Bank Account: hasFundsInSelectedBank is false
+    const emptyResult = getWithdrawFundsForSelectedAccount(
+      'acc-empty',
+      sampleCategoryFunds,
+      sampleUnallocated
+    );
+    assert.equal(emptyResult.hasFundsInSelectedBank, false);
+    assert.equal(emptyResult.namedFundsInAccount.length, 0);
+    assert.equal(emptyResult.unallocatedInAccount, 0);
+  });
+
+  it('resolves the default withdraw Goal Fund for a selected Bank Account and updates when switching accounts', () => {
+    // Switching to SeaBank (where only Travel Fund resides) automatically switches from E-Fund to Travel Fund
+    assert.equal(
+      resolveDefaultWithdrawFundForAccount(
+        'acc-seabank',
+        sampleCategoryFunds,
+        sampleUnallocated,
+        'E-Fund'
+      ),
+      'Travel Fund'
+    );
+
+    // Switching from GCash to BPI while 'Gen Fund' is selected preserves 'Gen Fund' since BPI also holds Gen Fund
+    assert.equal(
+      resolveDefaultWithdrawFundForAccount(
+        'acc-bpi',
+        sampleCategoryFunds,
+        sampleUnallocated,
+        'Gen Fund'
+      ),
+      'Gen Fund'
+    );
+
+    // Switching from GCash to BPI while 'E-Fund' is selected switches to 'Gen Fund' (since BPI has 0 E-Fund)
+    assert.equal(
+      resolveDefaultWithdrawFundForAccount(
+        'acc-bpi',
+        sampleCategoryFunds,
+        sampleUnallocated,
+        'E-Fund'
+      ),
+      'Gen Fund'
+    );
+  });
+});
+
+describe('46. Security Hardening: In-Memory OAuth Token Isolation & Spreadsheet Sanitization Guards (v1.25.27)', () => {
+  it('holds Google Drive OAuth bearer tokens strictly in JS memory and scrubs any legacy storage entries', async () => {
+    localStorage.setItem('capitalflow_drive_access_token', 'legacy-leaked-token');
+    localStorage.setItem('capitalflow_drive_token_time', '1700000000000');
+
+    setInMemoryAccessTokenForTest('mem-only-oauth-token-123', Date.now());
+    assert.equal(localStorage.getItem('capitalflow_drive_access_token'), null);
+    assert.equal(localStorage.getItem('capitalflow_drive_token_time'), null);
+    assert.equal(isDriveTokenExpired(), false);
+    assert.equal(await getAccessToken(), 'mem-only-oauth-token-123');
+
+    // Simulating an expired token (acquired 60 minutes ago) clears memory
+    setInMemoryAccessTokenForTest('expired-oauth-token', Date.now() - 60 * 60 * 1000);
+    assert.equal(isDriveTokenExpired(), true);
+    assert.equal(await getAccessToken(), null);
+
+    clearCachedToken();
+    assert.equal(await getAccessToken(), null);
+  });
+
+  it('neutralizes prototype-pollution cell values and caps oversized spreadsheet strings and dimensions without ReDoS delay', () => {
+    assert.equal(sanitizeSpreadsheetCell('__proto__'), '');
+    assert.equal(sanitizeSpreadsheetCell('CONSTRUCTOR'), '');
+    assert.equal(sanitizeSpreadsheetCell('prototype'), '');
+
+    const hugeString = 'A'.repeat(10000);
+    const sanitizedHuge = sanitizeSpreadsheetCell(hugeString);
+    assert.equal(sanitizedHuge.length, MAX_CELL_STRING_LENGTH);
+
+    // Ensure pathological currency strings resolve in < 20ms without catastrophic regex backtracking
+    const startMs = Date.now();
+    const pathologicalCurrency = '$' + ' '.repeat(50000) + '-'.repeat(5000) + '123.45';
+    const parsedNum = parseCurrencyNumber(pathologicalCurrency);
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(parsedNum, 0);
+    assert.ok(elapsedMs < 50, `Expected fast linear execution, took ${elapsedMs}ms`);
+
+    const rawRows = [
+      ['Category', 'Item', 'Actual Cost'],
+      ['__proto__', 'Water Bill', '650'],
+      ['constructor', 'prototype', '1200'],
+    ];
+    const sanitizedRows = sanitizeSpreadsheetRows(rawRows, 10, 5);
+    assert.equal(sanitizedRows[1][0], '');
+    assert.equal(sanitizedRows[2][0], '');
+    assert.equal(sanitizedRows[2][1], '');
+  });
+});
 
