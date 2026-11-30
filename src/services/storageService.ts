@@ -1329,12 +1329,16 @@ export class FinanceStorageService {
         continue;
       }
 
+      const hasLegacyFundPrefix =
+        /^(Budget Sync|Manual Deposit|Direct Deposit|Withdrawal):\s*/i.test(tx.note || '');
       const rawFund =
         tx.category ||
-        tx.note
-          .replace(/^(Budget Sync|Manual Deposit|Direct Deposit|Withdrawal):\s*/i, '')
-          .split(' — ')[0]
-          .trim();
+        (tx.source !== 'manual_deposit' || hasLegacyFundPrefix
+          ? tx.note
+              .replace(/^(Budget Sync|Manual Deposit|Direct Deposit|Withdrawal):\s*/i, '')
+              .split(' — ')[0]
+              .trim()
+          : '');
       const fMap = getFundMap(rawFund);
       if (!fMap) continue;
 
@@ -2292,25 +2296,37 @@ export class FinanceStorageService {
           !catTrim &&
           oldLower === 'compounding yields & dividend';
 
-        if (
+        const hasLegacySyncPrefix =
+          tx.source === 'budget_sync' && /^Budget Sync:\s*/i.test(tx.note || '');
+        const hasLegacyDepositPrefix =
+          /^(Budget Sync|Manual Deposit|Direct Deposit|Withdrawal|Yield):\s*/i.test(tx.note || '');
+
+        const catMatches =
           isUncategorizedYieldTarget ||
           catTrim.toLowerCase() === oldLower ||
-          (catTrim && matchesOldFund(catTrim, cleanNoteBase)) ||
-          (!catTrim && cleanNoteBase && matchesOldFund(cleanNoteBase, tx.category))
-        ) {
-          updated.category = newClean;
-          ledgerChanged = true;
-        }
-        if (toCatTrim.toLowerCase() === oldLower || (toCatTrim && matchesOldFund(toCatTrim))) {
-          updated.toCategory = newClean;
-          ledgerChanged = true;
-        }
-        if (
+          (catTrim &&
+            matchesOldFund(catTrim, hasLegacySyncPrefix ? cleanNoteBase : undefined)) ||
+          (!catTrim &&
+            cleanNoteBase &&
+            (tx.source !== 'manual_deposit' || hasLegacyDepositPrefix) &&
+            matchesOldFund(cleanNoteBase));
+        const toCatMatches =
+          toCatTrim.toLowerCase() === oldLower || (toCatTrim && matchesOldFund(toCatTrim));
+        const noteMatchesOldFund =
           cleanNote.toLowerCase() === oldLower ||
           cleanNoteBase.toLowerCase() === oldLower ||
           matchesOldFund(cleanNote) ||
-          matchesOldFund(cleanNoteBase)
-        ) {
+          matchesOldFund(cleanNoteBase);
+
+        if (catMatches) {
+          updated.category = newClean;
+          ledgerChanged = true;
+        }
+        if (toCatMatches) {
+          updated.toCategory = newClean;
+          ledgerChanged = true;
+        }
+        if ((catMatches || toCatMatches) && noteMatchesOldFund) {
           updated.note = `${newClean}${cleanNoteSuffix}`;
           ledgerChanged = true;
         }
@@ -2466,20 +2482,29 @@ export class FinanceStorageService {
           !catTrim &&
           targetLower === 'compounding yields & dividend';
 
+        const hasLegacySyncPrefix =
+          tx.source === 'budget_sync' && /^Budget Sync:\s*/i.test(tx.note || '');
+        const hasLegacyDepositPrefix =
+          /^(Budget Sync|Manual Deposit|Direct Deposit|Withdrawal|Yield):\s*/i.test(tx.note || '');
+
         const catMatches =
           isUncategorizedYieldTarget ||
           catTrim.toLowerCase() === targetLower ||
-          (catTrim && matchesTargetFund(catTrim, cleanNoteBase)) ||
-          (!catTrim && cleanNoteBase && matchesTargetFund(cleanNoteBase, tx.category));
+          (catTrim &&
+            matchesTargetFund(catTrim, hasLegacySyncPrefix ? cleanNoteBase : undefined)) ||
+          (!catTrim &&
+            cleanNoteBase &&
+            (tx.source !== 'manual_deposit' || hasLegacyDepositPrefix) &&
+            matchesTargetFund(cleanNoteBase));
         const toCatMatches =
           toCatTrim.toLowerCase() === targetLower || (toCatTrim && matchesTargetFund(toCatTrim));
-        const noteMatches =
+        const noteMatchesTargetFund =
           cleanNote.toLowerCase() === targetLower ||
           cleanNoteBase.toLowerCase() === targetLower ||
-          (cleanNote && matchesTargetFund(cleanNote)) ||
-          (cleanNoteBase && matchesTargetFund(cleanNoteBase));
+          Boolean(cleanNote && matchesTargetFund(cleanNote)) ||
+          Boolean(cleanNoteBase && matchesTargetFund(cleanNoteBase));
 
-        if (catMatches || toCatMatches || noteMatches) {
+        if (catMatches || toCatMatches) {
           ledgerChanged = true;
           const updated = { ...tx };
           if (catMatches) {
@@ -2488,8 +2513,8 @@ export class FinanceStorageService {
           if (toCatMatches) {
             updated.toCategory = destination;
           }
-          if (noteMatches || catMatches) {
-            updated.note = noteMatches ? `${destination}${cleanNoteSuffix}` : destination;
+          if (noteMatchesTargetFund || !cleanNote) {
+            updated.note = noteMatchesTargetFund ? `${destination}${cleanNoteSuffix}` : destination;
           }
           return updated;
         }

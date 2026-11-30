@@ -373,9 +373,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           }
           category = linkedEntry.category || category;
         } else if (tx.source === 'manual_deposit' && !tx.category) {
+          if (!/^(Budget Sync|Manual Deposit|Direct Deposit):\s*/i.test(tx.note || '')) {
+            return;
+          }
           const cleanNote = tx.note
             .replace(/^Budget Sync:\s*/i, '')
             .replace(/^Manual Deposit:\s*/i, '')
+            .replace(/^Direct Deposit:\s*/i, '')
             .trim();
           const canonicalNote = resolveCanonicalSinkingFundName(cleanNote, undefined, knownCanonicalPool);
           if (cleanNote && fundMap.has(canonicalNote.toLowerCase())) {
@@ -394,10 +398,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           if (rawCatTrim.toLowerCase() === 'general reserves / starting capital') {
             return;
           }
+          const legacySyncFundFromNote =
+            tx.source === 'budget_sync' && /^Budget Sync:\s*/i.test(tx.note || '')
+              ? findClosestSinkingFundMatch(cleanNote, knownCanonicalPool)
+              : null;
           fundName = rawCatTrim
             ? resolveCanonicalSinkingFundName(
                 rawCatTrim,
-                cleanNote,
+                legacySyncFundFromNote || rawCatTrim,
                 knownCanonicalPool,
                 !budget?.isPersonalizedTemplate
               )

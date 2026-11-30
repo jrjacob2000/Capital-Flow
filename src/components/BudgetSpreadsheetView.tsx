@@ -1521,7 +1521,7 @@ export const BudgetSpreadsheetView: React.FC<BudgetSpreadsheetViewProps> = ({
     const formatCsvCell = (val: string | undefined | null): string => {
       if (val === undefined || val === null) return '""';
       let clean = String(val).replace(/"/g, '""');
-      if (/^[=+\-@\t\r]/.test(clean)) {
+      if (/^[=+\-@\t\r\n]/.test(clean) || /^[=+\-@]/.test(clean.trimStart())) {
         clean = `'${clean}`;
       }
       return `"${clean}"`;
@@ -1583,6 +1583,7 @@ export const BudgetSpreadsheetView: React.FC<BudgetSpreadsheetViewProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (

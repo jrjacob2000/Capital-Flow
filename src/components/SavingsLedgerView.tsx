@@ -729,9 +729,13 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           }
           category = linkedEntry.category || category;
         } else if (tx.source === 'manual_deposit' && !tx.category) {
+          if (!/^(Budget Sync|Manual Deposit|Direct Deposit):\s*/i.test(tx.note || '')) {
+            return;
+          }
           const cleanNote = tx.note
             .replace(/^Budget Sync:\s*/i, '')
             .replace(/^Manual Deposit:\s*/i, '')
+            .replace(/^Direct Deposit:\s*/i, '')
             .split(' — ')[0]
             .trim();
           const canonicalNote = resolveCanonicalSinkingFundName(
@@ -756,10 +760,14 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           if (rawCatTrim.toLowerCase() === 'general reserves / starting capital') {
             return;
           }
+          const legacySyncFundFromNote =
+            tx.source === 'budget_sync' && /^Budget Sync:\s*/i.test(tx.note || '')
+              ? findClosestSinkingFundMatch(cleanNote, knownCanonicalPool)
+              : null;
           fundName = rawCatTrim
             ? resolveCanonicalSinkingFundName(
                 rawCatTrim,
-                cleanNote,
+                legacySyncFundFromNote || rawCatTrim,
                 knownCanonicalPool,
                 !budget?.isPersonalizedTemplate
               )
@@ -1106,7 +1114,9 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
       accountId: acc.id,
       accountName: acc.name,
       source: depositType,
-      category: chosenCategory || undefined,
+      category:
+        chosenCategory ||
+        (depositType === 'manual_deposit' ? 'General Reserves / Starting Capital' : undefined),
       note:
         depositNote.trim() ||
         (chosenCategory && chosenCategory !== 'General Reserves / Starting Capital'
@@ -1765,7 +1775,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                       onClick={() => {
                         setDepositType('manual_deposit');
                         setDepositCategory(isUnallocated ? '' : fund.name);
-                        setDepositNote(isUnallocated ? '' : fund.name);
+                        setDepositNote('');
                         const firstAcc = fund.accounts[0];
                         handleOpenTransactionModal('deposit', firstAcc ? firstAcc.accountId : undefined);
                       }}
@@ -2573,23 +2583,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                   </div>
                   <CustomSelect
                     value={depositCategory}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDepositCategory(val);
-                      if (val && val !== '__custom__') {
-                        const matchedTpl = budget?.itemTemplates?.find(
-                          (t) => t.type === 'saving' && t.item.trim().toLowerCase() === val.trim().toLowerCase()
-                        );
-                        const matchedFund = categoryFunds.find(
-                          (f) => f.name.toLowerCase() === val.trim().toLowerCase()
-                        );
-                        if (matchedTpl?.defaultSavingAccountId && ledger.accounts.some((a) => a.id === matchedTpl.defaultSavingAccountId)) {
-                          setDepositAccountId(matchedTpl.defaultSavingAccountId);
-                        } else if (matchedFund && matchedFund.accounts.length > 0) {
-                          setDepositAccountId(matchedFund.accounts[0].accountId);
-                        }
-                      }
-                    }}
+                    onChange={(e) => setDepositCategory(e.target.value)}
                     className="w-full min-w-0 h-8 sm:h-9 px-2 sm:px-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-[11px] sm:text-xs font-medium text-slate-900 dark:text-white outline-none"
                   >
                     {depositType === 'interest_yield' ? (

@@ -35,7 +35,13 @@ import {
 } from '../services/sampleData';
 import { AccountSelectDropdown } from './AccountSelectDropdown';
 import { CustomSelect } from './CustomSelect';
-import { formatCurrency, roundCurrency } from '../utils/budgetCalculations';
+import {
+  formatCurrency,
+  roundCurrency,
+  sortLedgerTransactionsForAggregation,
+  applyFundSliceOutflow,
+  reconcileFundAndAccountSlices,
+} from '../utils/budgetCalculations';
 
 interface LoansViewProps {
   ledger: SavingsLedgerData;
@@ -134,37 +140,54 @@ export const LoansView: React.FC<LoansViewProps> = ({
 
   // Compute Goal Fund balances per Bank Account so borrowed loan payments can deduct from a specific Goal Fund
   const goalFundsBreakdown = useMemo(() => {
+    const includeDefaults = !budget?.isPersonalizedTemplate;
+    const basePool = includeDefaults ? DEFAULT_SINKING_FUND_NAMES : [];
     const knownCanonicalPool = Array.from(
       new Set([
-        ...DEFAULT_SINKING_FUND_NAMES,
+        ...basePool,
         ...(budget.itemTemplates || [])
           .filter((t) => t.type === 'saving')
-          .map((t) => resolveCanonicalSinkingFundName(t.item, t.category, DEFAULT_SINKING_FUND_NAMES)),
+          .map((t) =>
+            resolveCanonicalSinkingFundName(t.item, t.category, basePool, includeDefaults)
+          ),
       ])
     );
 
     const fundMap = new Map<
       string,
       {
+        id: string;
         name: string;
+        category: string;
+        color: string;
         inflow: number;
         outflow: number;
-        byAccount: Map<string, number>;
+        accounts: Map<string, { accountId: string; accountName: string; amount: number }>;
+        txCount: number;
       }
     >();
 
     const getOrCreate = (rawName: string, category?: string) => {
-      const canonical = resolveCanonicalSinkingFundName(rawName, category, knownCanonicalPool).trim();
+      const canonical = resolveCanonicalSinkingFundName(
+        rawName,
+        category,
+        knownCanonicalPool,
+        includeDefaults
+      ).trim();
       const key = canonical.toLowerCase();
       if (!knownCanonicalPool.some((p) => p.toLowerCase() === key)) {
         knownCanonicalPool.push(canonical);
       }
       if (!fundMap.has(key)) {
         fundMap.set(key, {
+          id: `loan-fund-${fundMap.size + 1}`,
           name: canonical,
+          category: category || 'General Savings',
+          color: '#10b981',
           inflow: 0,
           outflow: 0,
-          byAccount: new Map(),
+          accounts: new Map(),
+          txCount: 0,
         });
       }
       return fundMap.get(key)!;
@@ -181,14 +204,40 @@ export const LoansView: React.FC<LoansViewProps> = ({
         }
       });
 
-    (ledger.transactions || []).forEach((tx) => {
+    const chronologicalTxs = sortLedgerTransactionsForAggregation(ledger.transactions || []);
+    const transferTxs: { accountId: string; toAccountId?: string; amount: number }[] = [];
+    const spilloverTxs: {
+      fromAccountId: string;
+      absorbedByAccountId: string;
+      amount: number;
+    }[] = [];
+
+    chronologicalTxs.forEach((tx) => {
       const amt = tx.amount || 0;
+      if (amt <= 0) return;
+      const accObj = (ledger.accounts || []).find((a) => a.id === tx.accountId);
+      const accName = accObj ? accObj.name : tx.accountName;
+
       if (tx.source === 'transfer') {
+        transferTxs.push({
+          accountId: tx.accountId,
+          toAccountId: tx.toAccountId,
+          amount: amt,
+        });
         if (tx.category && tx.category.trim().toLowerCase() !== 'general reserves / starting capital') {
           const f = getOrCreate(tx.category, tx.category);
-          f.byAccount.set(tx.accountId, (f.byAccount.get(tx.accountId) || 0) - amt);
+          f.txCount += 1;
+          applyFundSliceOutflow(f.accounts, tx.accountId, accName, amt);
           if (tx.toAccountId) {
-            f.byAccount.set(tx.toAccountId, (f.byAccount.get(tx.toAccountId) || 0) + amt);
+            const toAccObj = (ledger.accounts || []).find((a) => a.id === tx.toAccountId);
+            const toAccName = toAccObj ? toAccObj.name : (tx.toAccountName || 'Account');
+            const toSlice = f.accounts.get(tx.toAccountId) || {
+              accountId: tx.toAccountId,
+              accountName: toAccName,
+              amount: 0,
+            };
+            toSlice.amount = roundCurrency(toSlice.amount + amt);
+            f.accounts.set(tx.toAccountId, toSlice);
           }
         }
         return;
@@ -197,18 +246,38 @@ export const LoansView: React.FC<LoansViewProps> = ({
       if (tx.source === 'reallocation') {
         const fromCat = (tx.category || 'General Reserves / Starting Capital').trim();
         const toCat = (tx.toCategory || 'General Reserves / Starting Capital').trim();
-        if (fromCat.toLowerCase() !== 'general reserves / starting capital') {
+        const isFromUnallocated = fromCat.toLowerCase() === 'general reserves / starting capital';
+        const isToUnallocated = toCat.toLowerCase() === 'general reserves / starting capital';
+        let deductedSlices: { accountId: string; accountName: string; amount: number }[] = [];
+
+        if (!isFromUnallocated) {
           const fromF = getOrCreate(fromCat, fromCat);
-          fromF.outflow += amt;
-          if (tx.accountId) {
-            fromF.byAccount.set(tx.accountId, (fromF.byAccount.get(tx.accountId) || 0) - amt);
-          }
+          fromF.txCount += 1;
+          fromF.outflow = roundCurrency(fromF.outflow + amt);
+          deductedSlices = applyFundSliceOutflow(fromF.accounts, tx.accountId, accName, amt);
         }
-        if (toCat.toLowerCase() !== 'general reserves / starting capital') {
+        if (!isToUnallocated) {
           const toF = getOrCreate(toCat, toCat);
-          toF.inflow += amt;
-          if (tx.accountId) {
-            toF.byAccount.set(tx.accountId, (toF.byAccount.get(tx.accountId) || 0) + amt);
+          toF.txCount += 1;
+          toF.inflow = roundCurrency(toF.inflow + amt);
+          if (!isFromUnallocated && deductedSlices.length > 0) {
+            deductedSlices.forEach((slice) => {
+              const toSlice = toF.accounts.get(slice.accountId) || {
+                accountId: slice.accountId,
+                accountName: slice.accountName,
+                amount: 0,
+              };
+              toSlice.amount = roundCurrency(toSlice.amount + slice.amount);
+              toF.accounts.set(slice.accountId, toSlice);
+            });
+          } else if (tx.accountId) {
+            const toSlice = toF.accounts.get(tx.accountId) || {
+              accountId: tx.accountId,
+              accountName: accName,
+              amount: 0,
+            };
+            toSlice.amount = roundCurrency(toSlice.amount + amt);
+            toF.accounts.set(tx.accountId, toSlice);
           }
         }
         return;
@@ -227,7 +296,9 @@ export const LoansView: React.FC<LoansViewProps> = ({
           return;
         }
         const matched = findClosestSinkingFundMatch(rawCat, knownCanonicalPool);
-        fundName = matched || resolveCanonicalSinkingFundName(rawCat, rawCat, knownCanonicalPool);
+        fundName =
+          matched ||
+          resolveCanonicalSinkingFundName(rawCat, rawCat, knownCanonicalPool, includeDefaults);
       } else {
         const linkedEntry = tx.budgetEntryId
           ? (budget.entries || []).find((e) => e.id === tx.budgetEntryId)
@@ -235,17 +306,39 @@ export const LoansView: React.FC<LoansViewProps> = ({
         if (linkedEntry) {
           const rawItem = (linkedEntry.item || linkedEntry.description || '').trim();
           if (!rawItem || rawItem.toLowerCase() === 'general reserves / starting capital') return;
-          fundName = resolveCanonicalSinkingFundName(rawItem, linkedEntry.category, knownCanonicalPool);
+          fundName = resolveCanonicalSinkingFundName(
+            rawItem,
+            linkedEntry.category,
+            knownCanonicalPool,
+            includeDefaults
+          );
         } else if (rawCat) {
-          fundName = resolveCanonicalSinkingFundName(rawCat, rawCat, knownCanonicalPool);
+          fundName = resolveCanonicalSinkingFundName(
+            rawCat,
+            rawCat,
+            knownCanonicalPool,
+            includeDefaults
+          );
         } else {
+          if (
+            tx.source === 'manual_deposit' &&
+            !/^(Budget Sync|Manual Deposit|Direct Deposit):\s*/i.test(tx.note || '')
+          ) {
+            return;
+          }
           const cleanNote = (tx.note || '')
             .replace(/^Budget Sync:\s*/i, '')
             .replace(/^Manual Deposit:\s*/i, '')
             .replace(/^Direct Deposit:\s*/i, '')
+            .split(' — ')[0]
             .trim();
           if (!cleanNote) return;
-          const canonNote = resolveCanonicalSinkingFundName(cleanNote, undefined, knownCanonicalPool);
+          const canonNote = resolveCanonicalSinkingFundName(
+            cleanNote,
+            undefined,
+            knownCanonicalPool,
+            includeDefaults
+          );
           if (fundMap.has(canonNote.toLowerCase())) {
             fundName = canonNote;
           } else {
@@ -259,27 +352,54 @@ export const LoansView: React.FC<LoansViewProps> = ({
       }
 
       const f = getOrCreate(fundName, rawCat);
+      f.txCount += 1;
       if (tx.source === 'withdrawal') {
-        f.outflow += amt;
-        f.byAccount.set(tx.accountId, (f.byAccount.get(tx.accountId) || 0) - amt);
+        f.outflow = roundCurrency(f.outflow + amt);
+        const deductedSlices = applyFundSliceOutflow(f.accounts, tx.accountId, accName, amt);
+        if (tx.accountId) {
+          deductedSlices.forEach((d) => {
+            if (d.accountId && d.accountId !== tx.accountId && d.amount > 0.005) {
+              spilloverTxs.push({
+                fromAccountId: tx.accountId,
+                absorbedByAccountId: d.accountId,
+                amount: d.amount,
+              });
+            }
+          });
+        }
       } else {
-        f.inflow += amt;
-        f.byAccount.set(tx.accountId, (f.byAccount.get(tx.accountId) || 0) + amt);
+        f.inflow = roundCurrency(f.inflow + amt);
+        const cur = f.accounts.get(tx.accountId) || {
+          accountId: tx.accountId,
+          accountName: accName,
+          amount: 0,
+        };
+        cur.amount = roundCurrency(cur.amount + amt);
+        f.accounts.set(tx.accountId, cur);
       }
     });
 
-    const namedFunds = Array.from(fundMap.values()).map((f) => {
-      const currentBalance = Math.max(0, Math.round((f.inflow - f.outflow) * 100) / 100);
+    const totalAccountCapital = roundCurrency(
+      (ledger.accounts || []).reduce((sum, a) => sum + (a.balance || 0), 0)
+    );
+    const { reconciledFunds } = reconcileFundAndAccountSlices(
+      Array.from(fundMap.values()),
+      ledger.accounts || [],
+      totalAccountCapital,
+      transferTxs,
+      spilloverTxs
+    );
+
+    const namedFunds = reconciledFunds.map((rf) => {
       const accountBalances = new Map<string, number>();
-      f.byAccount.forEach((val, accId) => {
-        const rounded = Math.max(0, Math.round(val * 100) / 100);
-        if (rounded > 0.005) {
-          accountBalances.set(accId, rounded);
+      rf.accounts.forEach((slice) => {
+        if (slice.amount > 0.005) {
+          accountBalances.set(slice.accountId, roundCurrency(slice.amount));
         }
       });
       return {
-        name: f.name,
-        currentBalance,
+        name: rf.name,
+        currentBalance: rf.currentBalance,
         accountBalances,
       };
     });
@@ -301,7 +421,13 @@ export const LoansView: React.FC<LoansViewProps> = ({
       unallocatedByAccount,
       totalUnallocated,
     };
-  }, [ledger.transactions, ledger.accounts, budget.itemTemplates, budget.entries]);
+  }, [
+    ledger.transactions,
+    ledger.accounts,
+    budget.itemTemplates,
+    budget.entries,
+    budget.isPersonalizedTemplate,
+  ]);
 
   // Helper to compute derived loan metrics
   const getLoanMetrics = (loan: LoanRecord) => {

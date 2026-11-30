@@ -6078,5 +6078,264 @@ describe('46. Security Hardening: In-Memory OAuth Token Isolation & Spreadsheet 
     assert.equal(sanitizedRows[2][0], '');
     assert.equal(sanitizedRows[2][1], '');
   });
+
+  it('allocates a Direct Deposit with a custom Memo strictly to the selected Goal Fund without creating a new fund from the memo text', () => {
+    const { budget } = FinanceStorageService.startFreshBlankWorkspace(2026);
+    const customBudget = {
+      ...budget,
+      isPersonalizedTemplate: true,
+      itemTemplates: [
+        {
+          id: 'tpl-gen-sav',
+          type: 'saving' as const,
+          category: 'Short-Term & General Savings',
+          item: 'General Savings',
+          defaultEstimatedCost: 2000,
+          frequency: 'monthly' as const,
+        },
+        {
+          id: 'tpl-efund',
+          type: 'saving' as const,
+          category: 'Emergency & Safety Net',
+          item: 'Emergency Fund',
+          defaultEstimatedCost: 3000,
+          frequency: 'monthly' as const,
+        },
+      ],
+      entries: [],
+    };
+    FinanceStorageService.saveLocalBudget(customBudget);
+
+    const { ledger: initialLedger } = FinanceStorageService.addSavingsAccount({
+      name: 'GCash',
+      type: 'Digital Wallet / E-Money',
+      balance: 0,
+      color: '#3b82f6',
+      apy: 0,
+    });
+    const gcashId = initialLedger.accounts[0].id;
+
+    // Record a Direct Deposit into 'General Savings' with a custom Memo
+    const { ledger: afterDeposit } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-11-29',
+      year: 2026,
+      period: 'Nov',
+      amount: 2500,
+      accountId: gcashId,
+      accountName: 'GCash',
+      source: 'manual_deposit',
+      category: 'General Savings',
+      note: 'Side hustle bonus payout',
+    });
+
+    const activeFunds = collectActiveSinkingFundNames(customBudget, afterDeposit);
+    assert.deepEqual(activeFunds, ['General Savings', 'Emergency Fund']);
+    assert.equal(activeFunds.includes('Side hustle bonus payout'), false);
+
+    // Record an Emergency Fund deposit whose custom Memo happens to mention 'General Savings'
+    const { newTx: efundTx } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-11-29',
+      year: 2026,
+      period: 'Nov',
+      amount: 3000,
+      accountId: gcashId,
+      accountName: 'GCash',
+      source: 'manual_deposit',
+      category: 'Emergency Fund',
+      note: 'Monthly savings',
+    });
+
+    // Renaming 'General Savings' to 'Gen Fund' must NOT reassign the Emergency Fund transaction or overwrite custom memos
+    const renamed = FinanceStorageService.renameOrMergeSinkingFund(
+      customBudget,
+      'General Savings',
+      'Gen Fund'
+    );
+    const updatedEfundTx = renamed.ledger.transactions.find((t) => t.id === efundTx.id);
+    const updatedGenTx = renamed.ledger.transactions.find((t) => t.id !== efundTx.id);
+    assert.equal(updatedEfundTx?.category, 'Emergency Fund');
+    assert.equal(updatedEfundTx?.note, 'Monthly savings');
+    assert.equal(updatedGenTx?.category, 'Gen Fund');
+    assert.equal(updatedGenTx?.note, 'Side hustle bonus payout');
+  });
 });
+
+describe('47. Direct Deposit Memo Isolation, Fund Delete Memo Preservation & Cross-Account Slice Reconciliation', () => {
+  beforeEach(() => {
+    memoryStorage.clear();
+    FinanceStorageService.setCloudSessionActive(false);
+  });
+
+  it('preserves custom memos and isolates unrelated funds when deleting a Goal Fund or self-healing unallocated deposits', () => {
+    const { budget } = FinanceStorageService.startFreshBlankWorkspace(2026);
+    const customBudget = {
+      ...budget,
+      isPersonalizedTemplate: true,
+      itemTemplates: [
+        {
+          id: 'tpl-vacation',
+          type: 'saving' as const,
+          category: 'Family, Travel & Education Funds',
+          item: 'Vacation Fund',
+          defaultEstimatedCost: 4000,
+          frequency: 'monthly' as const,
+        },
+        {
+          id: 'tpl-emergency',
+          type: 'saving' as const,
+          category: 'Emergency & Safety Net',
+          item: 'Emergency Fund',
+          defaultEstimatedCost: 5000,
+          frequency: 'monthly' as const,
+        },
+      ],
+      entries: [],
+    };
+    FinanceStorageService.saveLocalBudget(customBudget);
+
+    const { ledger: initialLedger } = FinanceStorageService.addSavingsAccount({
+      name: 'BPI Savings',
+      type: 'Traditional Bank',
+      balance: 0,
+      color: '#10b981',
+      apy: 1.5,
+    });
+    const bpiId = initialLedger.accounts[0].id;
+
+    // 1. Direct Deposit to Vacation Fund with a custom user memo
+    const { newTx: vacTx } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-11-10',
+      year: 2026,
+      period: 'Nov',
+      amount: 4000,
+      accountId: bpiId,
+      accountName: 'BPI Savings',
+      source: 'manual_deposit',
+      category: 'Vacation Fund',
+      note: '13th month bonus allocation',
+    });
+
+    // 2. Direct Deposit to Emergency Fund whose custom memo happens to mention 'Vacation Fund'
+    const { newTx: emTx } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-11-12',
+      year: 2026,
+      period: 'Nov',
+      amount: 6000,
+      accountId: bpiId,
+      accountName: 'BPI Savings',
+      source: 'manual_deposit',
+      category: 'Emergency Fund',
+      note: 'Vacation Fund backup reserve',
+    });
+
+    // 3. Unallocated Direct Deposit whose custom memo mentions 'Vacation Fund'
+    const { newTx: unallocTx } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-11-15',
+      year: 2026,
+      period: 'Nov',
+      amount: 2000,
+      accountId: bpiId,
+      accountName: 'BPI Savings',
+      source: 'manual_deposit',
+      category: 'General Reserves / Starting Capital',
+      note: 'Vacation Fund',
+    });
+
+    // Deleting 'Vacation Fund' and reassigning to 'General Reserves / Starting Capital':
+    // - vacTx must move to 'General Reserves / Starting Capital' while preserving its custom memo ('13th month bonus allocation')
+    // - emTx must stay in 'Emergency Fund' with its memo untouched
+    // - unallocTx must stay in 'General Reserves / Starting Capital'
+    const deleted = FinanceStorageService.deleteSinkingFund(
+      customBudget,
+      'Vacation Fund',
+      'General Reserves / Starting Capital'
+    );
+
+    const afterVacTx = deleted.ledger.transactions.find((t) => t.id === vacTx.id);
+    const afterEmTx = deleted.ledger.transactions.find((t) => t.id === emTx.id);
+    const afterUnallocTx = deleted.ledger.transactions.find((t) => t.id === unallocTx.id);
+
+    assert.equal(afterVacTx?.category, 'General Reserves / Starting Capital');
+    assert.equal(afterVacTx?.note, '13th month bonus allocation');
+    assert.equal(afterEmTx?.category, 'Emergency Fund');
+    assert.equal(afterEmTx?.note, 'Vacation Fund backup reserve');
+    assert.equal(afterUnallocTx?.category, 'General Reserves / Starting Capital');
+  });
+
+  it('deducts the 500 spillover from Gen Fund in the other account without reducing Unallocated when withdrawing 3,000 from Gen Fund on GCash (2,500 Gen Fund + 1,500 E-Fund)', () => {
+    const accounts = [
+      { id: 'acc-gcash', name: 'GCash', balance: 1000 }, // 4,000 before 3,000 withdrawal -> 1,000 after
+      { id: 'acc-bpi', name: 'BPI', balance: 5000 }, // 2,000 Gen Fund + 3,000 Unallocated (0 E-Fund)
+    ];
+
+    const genFundSlices = new Map<string, { accountId: string; accountName: string; amount: number }>([
+      ['acc-gcash', { accountId: 'acc-gcash', accountName: 'GCash', amount: 2500 }],
+      ['acc-bpi', { accountId: 'acc-bpi', accountName: 'BPI', amount: 2000 }],
+    ]);
+    const eFundSlices = new Map<string, { accountId: string; accountName: string; amount: number }>([
+      ['acc-gcash', { accountId: 'acc-gcash', accountName: 'GCash', amount: 1500 }],
+    ]);
+
+    // Withdraw 3,000 from Gen Fund on GCash
+    const deducted = applyFundSliceOutflow(genFundSlices, 'acc-gcash', 'GCash', 3000);
+    assert.equal(deducted.length, 2);
+    assert.deepEqual(deducted[0], { accountId: 'acc-gcash', accountName: 'GCash', amount: 2500 });
+    assert.deepEqual(deducted[1], { accountId: 'acc-bpi', accountName: 'BPI', amount: 500 });
+
+    const spillovers = deducted
+      .filter((d) => d.accountId !== 'acc-gcash')
+      .map((d) => ({
+        fromAccountId: 'acc-gcash',
+        absorbedByAccountId: d.accountId,
+        amount: d.amount,
+      }));
+
+    const { reconciledFunds, categorizedNetSum } = reconcileFundAndAccountSlices(
+      [
+        {
+          id: 'fund-efund',
+          name: 'E-Fund',
+          category: 'Emergency & Safety Net',
+          color: '#10b981',
+          inflow: 1500,
+          outflow: 0,
+          accounts: eFundSlices,
+          txCount: 1,
+        },
+        {
+          id: 'fund-gen',
+          name: 'Gen Fund',
+          category: 'Short-Term & General Savings',
+          color: '#3b82f6',
+          inflow: 4500,
+          outflow: 3000,
+          accounts: genFundSlices,
+          txCount: 3,
+        },
+      ],
+      accounts,
+      6000,
+      [],
+      spillovers
+    );
+
+    const genFundAfter = reconciledFunds.find((f) => f.name === 'Gen Fund')!;
+    const eFundAfter = reconciledFunds.find((f) => f.name === 'E-Fund')!;
+
+    // Gen Fund net balance is reduced from 4,500 to 1,500 (0 in GCash, 1,500 in BPI)
+    assert.equal(genFundAfter.currentBalance, 1500);
+    assert.equal(genFundAfter.accounts.length, 1);
+    assert.equal(genFundAfter.accounts[0].accountId, 'acc-bpi');
+    assert.equal(genFundAfter.accounts[0].amount, 1500);
+
+    // E-Fund total balance remains 1,500, and total Unallocated remains untouched at 3,000 (6,000 total - 3,000 categorized)
+    assert.equal(eFundAfter.currentBalance, 1500);
+    assert.equal(categorizedNetSum, 3000);
+    const unallocatedRemainder = 6000 - categorizedNetSum;
+    assert.equal(unallocatedRemainder, 3000);
+  });
+});
+
+
+
 

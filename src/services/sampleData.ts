@@ -1862,9 +1862,13 @@ export function collectActiveSinkingFundNames(
       .trim();
 
     if (rawCatTrim) {
+      const legacySyncFundFromNote =
+        tx.source === 'budget_sync' && /^Budget Sync:\s*/i.test(tx.note || '')
+          ? findClosestSinkingFundMatch(cleanNote, dynamicPool)
+          : null;
       const resolvedCat = resolveCanonicalSinkingFundName(
         rawCatTrim,
-        cleanNote,
+        legacySyncFundFromNote || rawCatTrim,
         dynamicPool,
         includeDefaults
       );
