@@ -12,6 +12,10 @@ import {
   normalizeMonthlyTargetToTemplateCost,
   computeAnnualTargetFromTemplate,
   computeLoanMetrics,
+  getLoanPaymentPrincipalPortion,
+  computePeriodicLoanInterest,
+  computeAmortizingLoanScheduleSummary,
+  computePeriodicLoanBreakdown,
   parseDateToYearAndPeriod,
   buildAutoFillPeriodEntries,
   resolveTemplateBudgetVisibility,
@@ -52,6 +56,7 @@ import {
   collectActiveSinkingFundNames,
 } from '../services/sampleData';
 import { FinanceStorageService } from '../services/storageService';
+import { sanitizeDriveId, escapeDriveQueryLiteral } from '../services/driveService';
 import {
   analyzeAndParseWorksheet,
   parseUniversalRowsToEntries,
@@ -3825,7 +3830,7 @@ describe('31. Comprehensive All-Feature Health & Integration Probe Suite', () =>
     );
   });
 
-  it('Probe 5: Loans & Installment Amortization, Template Sync, Payment Recording & Metrics', () => {
+  it('Probe 5: Loans & Installment Amortization (0% Fixed & Diminishing-Balance + MRI), Template Sync, Payment Recording & Metrics', () => {
     const { budget } = FinanceStorageService.startFreshBlankWorkspace(2026);
     const loan: LoanRecord = {
       id: 'probe-loan-1',
@@ -3877,6 +3882,59 @@ describe('31. Comprehensive All-Feature Health & Integration Probe Suite', () =>
         (e) => e.loanId === 'probe-loan-1' && e.actualCost === 5000 && e.status === 'Paid'
       )
     );
+
+    // Diminishing-Balance + MRI Housing Loan Probe (₱4,778,820 @ 6.25% p.a., 276 months, ₱34,337.31/mo, ₱1,656.15 MRI):
+    const sched18 = computeAmortizingLoanScheduleSummary(4778820, 6.25, 276, 18, 'monthly');
+    assert.equal(sched18.outstandingBalance, 4632188.8);
+    const housingLoan: LoanRecord = {
+      id: 'probe-loan-pagibig',
+      name: 'Pag-IBIG Housing Loan',
+      direction: 'borrowed',
+      category: 'Housing / Mortgage',
+      principalAmount: 4778820,
+      totalContractAmount: 4778820,
+      annualInterestRate: 6.25,
+      periodicInsuranceFee: 1656.15,
+      installmentAmount: 34337.31,
+      totalInstallments: 276,
+      initialPaidAmount: sched18.priorPrincipalPaid,
+      initialInstallmentsPaid: 18,
+      frequency: 'monthly',
+      startDate: '2025-04-01',
+      status: 'active',
+      payments: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    FinanceStorageService.saveLoanContract(housingLoan, updatedActiveBudget!, 'monthly', {
+      syncToTemplate: false,
+    });
+
+    // Sync 19th payment directly from the Budget Sheet and verify exact ₱4,623,633.62 remaining balance
+    const syncedHousing = FinanceStorageService.syncBudgetLoanPaymentToLedger({
+      id: 'probe-entry-pagibig-19',
+      year: 2026,
+      period: 'Oct',
+      periodIndex: 9,
+      date: '2026-10-15',
+      type: 'expense',
+      category: 'Loans',
+      item: 'Pag-IBIG Housing Loan',
+      description: '19th Monthly Amortization',
+      reference: '',
+      amount: 34337.31,
+      estimatedCost: 34337.31,
+      actualCost: 34337.31,
+      difference: 0,
+      status: 'Paid',
+      paymentMethod: 'Bank Transfer',
+      loanId: 'probe-loan-pagibig',
+      createdAt: new Date().toISOString(),
+    });
+    assert.ok(syncedHousing.matchedLoan);
+    assert.equal(syncedHousing.matchedLoan!.payments[0].interestAmount, 25782.13);
+    assert.equal(syncedHousing.matchedLoan!.payments[0].principalAmount, 8555.18);
+    assert.equal(computeLoanMetrics(syncedHousing.matchedLoan!, []).remainingBalance, 4623633.62);
   });
 
   it('Probe 6: Universal Excel/CSV Import Parser & Multi-Year Full Backup Atomic Restore', () => {
@@ -3903,7 +3961,7 @@ describe('31. Comprehensive All-Feature Health & Integration Probe Suite', () =>
     assert.equal(parsed.entries[0].actualCost, 580);
   });
 
-  it('Probe 7: Security, Environment Database Isolation, PII Log Redaction & Sign-Out Memory Purge', () => {
+  it('Probe 7: Security, Environment Database Isolation, PII Log Redaction, Google Drive ID/JSON Sanitization & Sign-Out Memory Purge', () => {
     // 1. Environment database isolation
     const simulatedEnv = {
       VITE_DEV_FIREBASE_API_KEY: 'dev-key',
@@ -3937,9 +3995,84 @@ describe('31. Comprehensive All-Feature Health & Integration Probe Suite', () =>
     assert.ok(!sanitized.includes('alice.smith@domain.com'));
     assert.ok(!sanitized.includes('ya29.A0ARrdaM_secret_token_value'));
 
-    // 3. Sign-out memory purge
+    // 3. Google Drive resource ID validation, query literal escaping & cloud JSON prototype-pollution guard
+    assert.equal(sanitizeDriveId('1aBcD_eFgH-987654321'), '1aBcD_eFgH-987654321');
+    assert.throws(() => sanitizeDriveId('../../etc/passwd'), /Invalid Google Drive resource ID/);
+    assert.throws(() => sanitizeDriveId("folder123' or trashed = true"), /Invalid Google Drive resource ID/);
+    assert.equal(escapeDriveQueryLiteral("CapitalFlow's \\ Backup"), "CapitalFlow\\'s \\\\ Backup");
+    const pollutedJson = JSON.parse('{"year":2026,"__proto__":{"polluted":true},"constructor":{"prototype":{"x":1}}}');
+    const cleanJson = FinanceStorageService.sanitizeImportedJson<any>(pollutedJson);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanJson, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanJson, 'constructor'), false);
+
+    // 4. Sign-out memory purge
     FinanceStorageService.clearCloudSessionMemory();
     assert.equal(FinanceStorageService.isCloudSessionActive(), false);
+  });
+
+  it('Probe 8: Bank Account Earmarked Goal Fund Slice Reconciliation, Direct Deposit Memo Isolation & Loan Pre-Funded Bank/Fund Deduction', () => {
+    const { budget } = FinanceStorageService.startFreshBlankWorkspace(2026);
+    const ledger = FinanceStorageService.loadLocalSavingsLedger();
+    ledger.accounts = [
+      { id: 'probe-acc-checking', name: 'Checking Account', type: 'Checking', balance: 50000, color: '#4f46e5' },
+    ];
+    ledger.transactions = [
+      {
+        id: 'probe-tx-pdc-seed',
+        date: '2026-01-10',
+        year: 2026,
+        period: 'Jan',
+        amount: 50000,
+        accountId: 'probe-acc-checking',
+        accountName: 'Checking Account',
+        source: 'manual_deposit',
+        category: 'PDC Fund',
+        note: 'Initial PDC Check Funding — Custom Memo Only',
+      },
+    ];
+    ledger.loans = [
+      {
+        id: 'probe-loan-pdc',
+        name: 'Auto Loan PDC',
+        direction: 'borrowed',
+        category: 'Auto / Vehicle Loan',
+        principalAmount: 100000,
+        totalContractAmount: 100000,
+        annualInterestRate: 12,
+        periodicInsuranceFee: 0,
+        installmentAmount: 10000,
+        totalInstallments: 12,
+        frequency: 'monthly',
+        initialPaidAmount: 0,
+        initialInstallmentsPaid: 0,
+        startDate: '2026-01-15',
+        status: 'active',
+        payments: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    FinanceStorageService.saveLocalSavingsLedger(ledger);
+
+    // Record a ₱10,000 payment (₱1,000 interest + ₱9,000 principal) deducted from Checking Account & PDC Fund
+    const res = FinanceStorageService.recordLoanPayment(
+      'probe-loan-pdc',
+      {
+        amount: 10000,
+        interestAmount: 1000,
+        date: '2026-02-15',
+        note: 'Check #001',
+        recordInBudget: false,
+        deductFromAccountId: 'probe-acc-checking',
+        deductFromFundCategory: 'PDC Fund',
+      },
+      budget,
+      'monthly'
+    );
+
+    // Checking Account drops by full ₱10,000 check (50,000 -> 40,000), while Loan Remaining Balance drops by ₱9,000 principal (100,000 -> 91,000)
+    assert.equal(res.ledger.accounts.find((a) => a.id === 'probe-acc-checking')!.balance, 40000);
+    assert.equal(computeLoanMetrics(res.loan!, []).remainingBalance, 91000);
   });
 });
 
@@ -6334,8 +6467,447 @@ describe('47. Direct Deposit Memo Isolation, Fund Delete Memo Preservation & Cro
     const unallocatedRemainder = 6000 - categorizedNetSum;
     assert.equal(unallocatedRemainder, 3000);
   });
+
+  it('deducts the full monthly amortization check (Principal + Interest) from Checking Account & PDC Fund while reducing the loan Remaining Balance by only the Principal portion', () => {
+    const { budget } = FinanceStorageService.startFreshBlankWorkspace(2026);
+    const ledger = FinanceStorageService.loadLocalSavingsLedger();
+
+    // Set up Checking Account with ₱50,000 held in PDC Fund
+    ledger.accounts = [
+      {
+        id: 'acc-checking',
+        name: 'Checking Account',
+        type: 'Bank',
+        balance: 50000,
+        color: '#4f46e5',
+      },
+    ];
+    ledger.transactions = [
+      {
+        id: 'tx-pdc-seed',
+        date: '2026-01-01',
+        year: 2026,
+        period: 'Jan',
+        amount: 50000,
+        accountId: 'acc-checking',
+        accountName: 'Checking Account',
+        source: 'manual_deposit',
+        category: 'PDC Fund',
+        note: 'PDC Fund allocation for loan checks',
+      },
+    ];
+    ledger.loans = [
+      {
+        id: 'loan-house-1',
+        name: 'Housing Loan',
+        direction: 'borrowed',
+        category: 'Housing / Mortgage',
+        counterparty: 'BPI',
+        principalAmount: 100000,
+        totalContractAmount: 100000, // Tracks Principal Balance
+        installmentAmount: 15000, // Monthly amortization check = ₱11,000 Principal + ₱4,000 Interest
+        totalInstallments: 10,
+        frequency: 'monthly',
+        biweeklyPeriod: 'both',
+        initialPaidAmount: 0,
+        initialInstallmentsPaid: 0,
+        startDate: '2026-01-01',
+        status: 'active',
+        payments: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    FinanceStorageService.saveLocalSavingsLedger(ledger);
+
+    // Record a ₱15,000 monthly amortization check with ₱4,000 interest included
+    const payRes = FinanceStorageService.recordLoanPayment(
+      'loan-house-1',
+      {
+        amount: 15000,
+        interestAmount: 4000,
+        date: '2026-02-01',
+        note: 'PDC Check #1001',
+        recordInBudget: false,
+        deductFromAccountId: 'acc-checking',
+        deductFromFundCategory: 'PDC Fund',
+      },
+      budget,
+      'monthly'
+    );
+
+    // 1. Checking Account balance is reduced by the full ₱15,000 check (50,000 -> 35,000)
+    const checkingAcc = payRes.ledger.accounts.find((a) => a.id === 'acc-checking')!;
+    assert.equal(checkingAcc.balance, 35000);
+
+    // 2. PDC Fund withdrawal transaction is recorded for the full ₱15,000 check
+    const withdrawalTx = payRes.ledger.transactions.find((t) => t.source === 'withdrawal')!;
+    assert.ok(withdrawalTx);
+    assert.equal(withdrawalTx.amount, 15000);
+    assert.equal(withdrawalTx.accountId, 'acc-checking');
+    assert.equal(withdrawalTx.category, 'PDC Fund');
+
+    // 3. LoanPayment stores amount=15,000, interestAmount=4,000, principalAmount=11,000
+    const recordedPay = payRes.loan!.payments[0];
+    assert.equal(recordedPay.amount, 15000);
+    assert.equal(recordedPay.interestAmount, 4000);
+    assert.equal(recordedPay.principalAmount, 11000);
+    assert.equal(getLoanPaymentPrincipalPortion(recordedPay), 11000);
+
+    // 4. Loan Remaining Balance is reduced by ONLY the ₱11,000 principal (100,000 -> 89,000)
+    const metrics = computeLoanMetrics(payRes.loan!);
+    assert.equal(metrics.totalPaid, 11000);
+    assert.equal(metrics.totalInterestPaid, 4000);
+    assert.equal(metrics.totalCashPaid, 15000);
+    assert.equal(metrics.remainingBalance, 89000);
+    assert.equal(metrics.termsPaid, 1);
+    assert.equal(metrics.isCompleted, false);
+
+    // 5. Auto-computed periodic interest & MRI/Insurance breakdown on Pag-IBIG Housing Loan
+    // Before 19th payment (18 terms paid on ₱4,778,820 @ 6.25% p.a. over 276 months):
+    const sched18 = computeAmortizingLoanScheduleSummary(4778820, 6.25, 276, 18, 'monthly');
+    assert.equal(sched18.baseAnnuityPI, 32681.16);
+    assert.equal(sched18.outstandingBalance, 4632188.8);
+    assert.equal(sched18.priorPrincipalPaid, 146631.2);
+
+    // 19th payment of ₱34,337.31 (₱24,125.98 Interest + ₱1,656.15 MRI/FII Insurance = ₱25,782.13 Non-Principal, ₱8,555.18 Principal):
+    const breakdown19 = computePeriodicLoanBreakdown({
+      remainingBalance: sched18.outstandingBalance,
+      annualInterestRate: 6.25,
+      remainingTerms: 276 - 18,
+      installmentAmount: 34337.31,
+      frequency: 'monthly',
+    });
+    assert.equal(breakdown19.interestOnly, 24125.98);
+    assert.equal(breakdown19.insuranceAndFees, 1656.15);
+    assert.equal(breakdown19.totalNonPrincipal, 25782.13);
+    assert.equal(breakdown19.principalPortion, 8555.18);
+    assert.equal(roundCurrency(sched18.outstandingBalance - breakdown19.principalPortion), 4623633.62);
+
+    // And after 19 terms paid directly in the schedule:
+    const sched19 = computeAmortizingLoanScheduleSummary(4778820, 6.25, 276, 19, 'monthly');
+    assert.equal(sched19.outstandingBalance, 4623633.62);
+    assert.equal(sched19.priorPrincipalPaid, 155186.38);
+
+    // 6. Custom MRI override (e.g. MRI premium changes to ₱1,500.00 while monthly check stays ₱34,337.31):
+    const breakdownCustomMri = computePeriodicLoanBreakdown({
+      remainingBalance: sched18.outstandingBalance,
+      annualInterestRate: 6.25,
+      periodicInsuranceFee: 1500,
+      remainingTerms: 276 - 18,
+      installmentAmount: 34337.31,
+      frequency: 'monthly',
+    });
+    assert.equal(breakdownCustomMri.interestOnly, 24125.98);
+    assert.equal(breakdownCustomMri.insuranceAndFees, 1500);
+    assert.equal(breakdownCustomMri.totalNonPrincipal, 25625.98);
+    assert.equal(breakdownCustomMri.principalPortion, 8711.33);
+
+    // 7. Loan without MRI (periodicInsuranceFee = 0): zero MRI is deducted, 100% of payment after interest reduces principal
+    const breakdownNoMri = computePeriodicLoanBreakdown({
+      remainingBalance: 100000,
+      annualInterestRate: 6,
+      periodicInsuranceFee: 0,
+      remainingTerms: 12,
+      installmentAmount: 10000,
+      frequency: 'monthly',
+    });
+    assert.equal(breakdownNoMri.interestOnly, 500);
+    assert.equal(breakdownNoMri.insuranceAndFees, 0);
+    assert.equal(breakdownNoMri.totalNonPrincipal, 500);
+    assert.equal(breakdownNoMri.principalPortion, 9500);
+
+    // 8. Marking a loan expense row as Paid directly on the Budget Sheet auto-splits diminishing-balance Interest + MRI:
+    const pagIbigLoan: LoanRecord = {
+      id: 'loan-pagibig-1',
+      name: 'Pag-IBIG Housing Loan',
+      direction: 'borrowed',
+      category: 'Housing / Mortgage',
+      principalAmount: 4778820,
+      totalContractAmount: 4778820,
+      annualInterestRate: 6.25,
+      periodicInsuranceFee: 1656.15,
+      installmentAmount: 34337.31,
+      totalInstallments: 276,
+      frequency: 'monthly',
+      biweeklyPeriod: 'both',
+      initialPaidAmount: 146631.2,
+      initialInstallmentsPaid: 18,
+      startDate: '2025-04-01',
+      status: 'active',
+      payments: [],
+      createdAt: '2025-04-01T00:00:00.000Z',
+      updatedAt: '2025-04-01T00:00:00.000Z',
+    };
+    const testLedger = FinanceStorageService.loadLocalSavingsLedger();
+    testLedger.loans = [pagIbigLoan];
+    FinanceStorageService.saveLocalSavingsLedger(testLedger);
+
+    const budgetSyncRes = FinanceStorageService.syncBudgetLoanPaymentToLedger({
+      id: 'entry-pagibig-oct',
+      year: 2026,
+      period: 'Oct',
+      periodIndex: 9,
+      date: '2026-10-15',
+      type: 'expense',
+      category: 'Loans',
+      item: 'Pag-IBIG Housing Loan',
+      description: 'Monthly Amortization',
+      reference: '',
+      amount: 34337.31,
+      estimatedCost: 34337.31,
+      actualCost: 34337.31,
+      difference: 0,
+      status: 'Paid',
+      paymentMethod: 'Bank Transfer',
+      loanId: 'loan-pagibig-1',
+      createdAt: '2026-10-15T00:00:00.000Z',
+    });
+    assert.ok(budgetSyncRes.matchedLoan);
+    assert.equal(budgetSyncRes.matchedLoan!.payments.length, 1);
+    assert.equal(budgetSyncRes.matchedLoan!.payments[0].amount, 34337.31);
+    assert.equal(budgetSyncRes.matchedLoan!.payments[0].interestAmount, 25782.13);
+    assert.equal(budgetSyncRes.matchedLoan!.payments[0].principalAmount, 8555.18);
+    const syncedMetrics = computeLoanMetrics(budgetSyncRes.matchedLoan!, []);
+    assert.equal(syncedMetrics.remainingBalance, 4623633.62);
+
+    // 9. Google Drive ID and query literal sanitization blocks path traversal and query injection:
+    assert.equal(sanitizeDriveId('1aBcD_eFgH-987654321'), '1aBcD_eFgH-987654321');
+    assert.throws(() => sanitizeDriveId('../../etc/passwd'), /Invalid Google Drive resource ID/);
+    assert.throws(() => sanitizeDriveId("folder123' or trashed = true"), /Invalid Google Drive resource ID/);
+    assert.equal(escapeDriveQueryLiteral("Test's \\ Folder"), "Test\\'s \\\\ Folder");
+  });
 });
 
+describe('48. Universal Loan Types, Repricing, Extra Principal Payments, Budget Sheet Sync & Drive Sanitization', () => {
+  it('handles all 3 loan archetypes: Diminishing + MRI, Diminishing without MRI, and 0% Fixed-Contract Installments', () => {
+    // Archetype A: Diminishing-Balance with MRI (Pag-IBIG Housing Loan)
+    const archA = computePeriodicLoanBreakdown({
+      remainingBalance: 4632188.8,
+      annualInterestRate: 6.25,
+      periodicInsuranceFee: 1656.15,
+      remainingTerms: 258,
+      installmentAmount: 34337.31,
+      frequency: 'monthly',
+    });
+    assert.equal(archA.interestOnly, 24125.98);
+    assert.equal(archA.insuranceAndFees, 1656.15);
+    assert.equal(archA.totalNonPrincipal, 25782.13);
+    assert.equal(archA.principalPortion, 8555.18);
+
+    // Archetype B: Diminishing-Balance without MRI (Auto / Personal / SSS / Co-op Loan)
+    const archB = computePeriodicLoanBreakdown({
+      remainingBalance: 500000,
+      annualInterestRate: 9.0,
+      periodicInsuranceFee: 0,
+      remainingTerms: 36,
+      installmentAmount: 15900,
+      frequency: 'monthly',
+    });
+    assert.equal(archB.interestOnly, 3750);
+    assert.equal(archB.insuranceAndFees, 0);
+    assert.equal(archB.totalNonPrincipal, 3750);
+    assert.equal(archB.principalPortion, 12150);
+
+    // Archetype C: 0% Interest / Flat-Rate Fixed Contract (Credit Card 0% Installment / Gadget Plan)
+    const archC = computePeriodicLoanBreakdown({
+      remainingBalance: 60000,
+      annualInterestRate: 0,
+      periodicInsuranceFee: 0,
+      remainingTerms: 12,
+      installmentAmount: 5000,
+      frequency: 'monthly',
+    });
+    assert.equal(archC.interestOnly, 0);
+    assert.equal(archC.insuranceAndFees, 0);
+    assert.equal(archC.totalNonPrincipal, 0);
+    assert.equal(archC.principalPortion, 5000);
+  });
+
+  it('keeps inferred MRI anchored to the scheduled installmentAmount even when the user makes a larger extra principal payment', () => {
+    const scheduledInstallment = 34337.31;
+    const extraOneTimePayment = 50000.0;
+
+    // Anchored to scheduledInstallment (34,337.31): inferred MRI remains 1,656.15
+    const breakdownAnchored = computePeriodicLoanBreakdown({
+      remainingBalance: 4632188.8,
+      annualInterestRate: 6.25,
+      remainingTerms: 258,
+      installmentAmount: scheduledInstallment,
+      frequency: 'monthly',
+    });
+    assert.equal(breakdownAnchored.interestOnly, 24125.98);
+    assert.equal(breakdownAnchored.insuranceAndFees, 1656.15);
+    assert.equal(breakdownAnchored.totalNonPrincipal, 25782.13);
+
+    // When paying 50,000 total with 25,782.13 Non-Principal (Interest + MRI), the entire extra 15,662.69 goes to Principal (24,217.87 total principal reduction)
+    const principalApplied = roundCurrency(extraOneTimePayment - breakdownAnchored.totalNonPrincipal);
+    assert.equal(principalApplied, 24217.87);
+  });
+
+  it('preserves historical payment splits when interest rate or MRI premium is repriced mid-loan (e.g. after 10 years)', () => {
+    const loan: LoanRecord = {
+      id: 'loan-reprice-test',
+      name: 'Housing Loan Reprice',
+      direction: 'borrowed',
+      category: 'Housing / Mortgage',
+      principalAmount: 4778820,
+      totalContractAmount: 4778820,
+      annualInterestRate: 6.25,
+      periodicInsuranceFee: 1656.15,
+      installmentAmount: 34337.31,
+      totalInstallments: 276,
+      frequency: 'monthly',
+      biweeklyPeriod: 'both',
+      initialPaidAmount: 146631.2,
+      initialInstallmentsPaid: 18,
+      startDate: '2025-04-01',
+      status: 'active',
+      payments: [
+        {
+          id: 'p-19',
+          loanId: 'loan-reprice-test',
+          date: '2026-10-15',
+          year: 2026,
+          period: 'Oct',
+          amount: 34337.31,
+          interestAmount: 25782.13,
+          principalAmount: 8555.18,
+          source: 'manual_payment',
+        },
+      ],
+      createdAt: '2025-04-01T00:00:00.000Z',
+      updatedAt: '2026-10-15T00:00:00.000Z',
+    };
+
+    const metricsBeforeReprice = computeLoanMetrics(loan, []);
+    assert.equal(metricsBeforeReprice.remainingBalance, 4623633.62);
+
+    // Reprice loan to 7.50% p.a. and update MRI to 1,500.00 with new monthly amortization of 38,500.00
+    const repricedLoan: LoanRecord = {
+      ...loan,
+      annualInterestRate: 7.5,
+      periodicInsuranceFee: 1500,
+      installmentAmount: 38500,
+    };
+
+    // Historical balance after 19th payment is strictly preserved at 4,623,633.62
+    const metricsAfterReprice = computeLoanMetrics(repricedLoan, []);
+    assert.equal(metricsAfterReprice.remainingBalance, 4623633.62);
+
+    // Next (20th) payment uses the new 7.50% p.a. rate on 4,623,633.62 + 1,500.00 MRI
+    const nextBreakdown = computePeriodicLoanBreakdown({
+      remainingBalance: metricsAfterReprice.remainingBalance,
+      annualInterestRate: repricedLoan.annualInterestRate,
+      periodicInsuranceFee: repricedLoan.periodicInsuranceFee,
+      remainingTerms: metricsAfterReprice.remainingTerms,
+      installmentAmount: repricedLoan.installmentAmount,
+      frequency: repricedLoan.frequency,
+    });
+    // 4,623,633.62 * (0.075 / 12) = 28,897.71 interest + 1,500.00 MRI = 30,397.71 non-principal
+    assert.equal(nextBreakdown.interestOnly, 28897.71);
+    assert.equal(nextBreakdown.insuranceAndFees, 1500);
+    assert.equal(nextBreakdown.totalNonPrincipal, 30397.71);
+    assert.equal(nextBreakdown.principalPortion, 8102.29);
+  });
+
+  it('synchronizes sequential multi-month Budget Sheet loan payments with diminishing-balance amortization and reverts cleanly on deletion', () => {
+    const seqLedger = FinanceStorageService.loadLocalSavingsLedger();
+    seqLedger.accounts = [
+      { id: 'acc-1', name: 'Checking Account', type: 'Checking', balance: 100000, color: '#4f46e5' },
+    ];
+    seqLedger.transactions = [];
+    seqLedger.loans = [
+      {
+        id: 'loan-seq-1',
+        name: 'Pag-IBIG Sequential Loan',
+        direction: 'borrowed',
+        category: 'Housing / Mortgage',
+        principalAmount: 4778820,
+        totalContractAmount: 4778820,
+        annualInterestRate: 6.25,
+        periodicInsuranceFee: 1656.15,
+        installmentAmount: 34337.31,
+        totalInstallments: 276,
+        frequency: 'monthly',
+        biweeklyPeriod: 'both',
+        initialPaidAmount: 146631.2,
+        initialInstallmentsPaid: 18,
+        startDate: '2025-04-01',
+        status: 'active',
+        payments: [],
+        createdAt: '2025-04-01T00:00:00.000Z',
+        updatedAt: '2025-04-01T00:00:00.000Z',
+      },
+    ];
+    FinanceStorageService.saveLocalSavingsLedger(seqLedger);
+
+    // 19th payment via Budget Sheet (Oct 2026)
+    const octEntry = {
+      id: 'entry-seq-oct',
+      year: 2026,
+      period: 'Oct',
+      periodIndex: 9,
+      date: '2026-10-15',
+      type: 'expense' as const,
+      category: 'Loans',
+      item: 'Pag-IBIG Sequential Loan',
+      description: 'Oct Amortization',
+      reference: '',
+      amount: 34337.31,
+      estimatedCost: 34337.31,
+      actualCost: 34337.31,
+      difference: 0,
+      status: 'Paid' as const,
+      paymentMethod: 'Bank Transfer' as const,
+      loanId: 'loan-seq-1',
+      createdAt: '2026-10-15T00:00:00.000Z',
+    };
+    const res19 = FinanceStorageService.syncBudgetLoanPaymentToLedger(octEntry, false);
+    assert.equal( computeLoanMetrics(res19.matchedLoan!, []).remainingBalance, 4623633.62);
+
+    // 20th payment via Budget Sheet (Nov 2026): interest automatically diminishes on the new 4,623,633.62 balance!
+    // 4,623,633.62 * (0.0625 / 12) = 24,081.43 interest + 1,656.15 MRI = 25,737.58 non-principal, 8,599.73 principal
+    const novEntry = {
+      ...octEntry,
+      id: 'entry-seq-nov',
+      period: 'Nov',
+      periodIndex: 10,
+      date: '2026-11-15',
+      description: 'Nov Amortization',
+    };
+    const res20 = FinanceStorageService.syncBudgetLoanPaymentToLedger(novEntry, false);
+    assert.equal(res20.matchedLoan!.payments.length, 2);
+    assert.equal(res20.matchedLoan!.payments[1].interestAmount, 25737.58);
+    assert.equal(res20.matchedLoan!.payments[1].principalAmount, 8599.73);
+    assert.equal(
+      computeLoanMetrics(res20.matchedLoan!, []).remainingBalance,
+      roundCurrency(4623633.62 - 8599.73)
+    );
+
+    // Deleting the Nov 2026 Budget Sheet payment restores balance to 4,623,633.62
+    const resDelNov = FinanceStorageService.syncBudgetLoanPaymentToLedger(novEntry, true);
+    assert.equal(resDelNov.matchedLoan!.payments.length, 1);
+    assert.equal(computeLoanMetrics(resDelNov.matchedLoan!, []).remainingBalance, 4623633.62);
+  });
+
+  it('sanitizes prototype-pollution keys on cloud-restored JSON payloads and rejects malformed Google Drive resource IDs', () => {
+    const rawCloudJson = JSON.parse(
+      '{"year":2026,"__proto__":{"pollutedFlag":true},"nested":{"constructor":{"prototype":{"bad":1}},"ok":42}}'
+    );
+    const cleaned = FinanceStorageService.sanitizeImportedJson<any>(rawCloudJson);
+    assert.equal(cleaned.year, 2026);
+    assert.equal(cleaned.nested.ok, 42);
+    assert.equal(({} as any).pollutedFlag, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleaned, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleaned.nested, 'constructor'), false);
+
+    assert.throws(() => sanitizeDriveId(''), /Invalid Google Drive resource ID/);
+    assert.throws(() => sanitizeDriveId('../files/123'), /Invalid Google Drive resource ID/);
+    assert.throws(() => sanitizeDriveId('id?alt=media&fields=*'), /Invalid Google Drive resource ID/);
+    assert.equal(sanitizeDriveId('19xYz_AbCdEf-0123456789'), '19xYz_AbCdEf-0123456789');
+  });
+});
 
 
 

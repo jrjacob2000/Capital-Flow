@@ -17,6 +17,26 @@ export const getBudgetFileName = (year: number) => `capitalflow_budget_${year}.j
 export const SAVINGS_LEDGER_FILE_NAME = 'capitalflow_savings_ledger.json';
 export const BUDGET_TEMPLATE_FILE_NAME = 'capitalflow_budget_template.json';
 
+const DRIVE_ID_PATTERN = /^[a-zA-Z0-9_\-]+$/;
+
+/**
+ * Validates and URL-encodes a Google Drive file or folder ID to prevent path traversal or query tampering.
+ */
+export function sanitizeDriveId(rawId: string): string {
+  const clean = (rawId || '').trim();
+  if (!clean || clean.length > 256 || !DRIVE_ID_PATTERN.test(clean)) {
+    throw new Error('Invalid Google Drive resource ID format.');
+  }
+  return encodeURIComponent(clean);
+}
+
+/**
+ * Escapes backslashes and single quotes for safe interpolation inside Google Drive v3 search query literals.
+ */
+export function escapeDriveQueryLiteral(raw: string): string {
+  return (raw || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
 /**
  * Custom error thrown when a Google Drive OAuth session has expired or is unauthorized (HTTP 401)
  */
@@ -92,8 +112,9 @@ export function clearDriveFolderCache(): void {
 export async function getFolderById(accessToken: string, folderId: string): Promise<DriveFileInfo | null> {
   if (!folderId) return null;
   try {
+    const safeId = sanitizeDriveId(folderId);
     const response = await fetch(
-      `${DRIVE_API_URL}/files/${encodeURIComponent(folderId)}?fields=id,name,mimeType,trashed,webViewLink,modifiedTime,parents`,
+      `${DRIVE_API_URL}/files/${safeId}?fields=id,name,mimeType,trashed,webViewLink,modifiedTime,parents`,
       {
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -156,7 +177,8 @@ export async function findAllCapitalFlowFolders(accessToken: string): Promise<Dr
  * Lists all active files located inside a specific Drive folder
  */
 export async function listFilesInFolder(accessToken: string, folderId: string): Promise<DriveFileInfo[]> {
-  const query = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
+  const safeFolderId = escapeDriveQueryLiteral(sanitizeDriveId(folderId));
+  const query = encodeURIComponent(`'${safeFolderId}' in parents and trashed = false`);
   const response = await fetch(
     `${DRIVE_API_URL}/files?q=${query}&fields=files(id,name,mimeType,modifiedTime,size,parents,webViewLink)&pageSize=100`,
     {
@@ -179,7 +201,8 @@ export async function listFilesInFolder(accessToken: string, folderId: string): 
  * Safely moves a Drive file or folder to Trash
  */
 export async function trashDriveFileOrFolder(accessToken: string, fileOrFolderId: string): Promise<boolean> {
-  const response = await fetch(`${DRIVE_API_URL}/files/${encodeURIComponent(fileOrFolderId)}`, {
+  const safeId = sanitizeDriveId(fileOrFolderId);
+  const response = await fetch(`${DRIVE_API_URL}/files/${safeId}`, {
     method: 'PATCH',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -491,10 +514,13 @@ export async function moveFileToFolder(
     return; // Already in the dedicated folder
   }
 
+  const safeFileId = sanitizeDriveId(fileId);
+  const safeTargetFolderId = sanitizeDriveId(targetFolderId);
+
   let parentsToRemove = currentParents;
   if (!parentsToRemove) {
     // Fetch current parents from Drive metadata
-    const metaRes = await fetch(`${DRIVE_API_URL}/files/${fileId}?fields=parents`, {
+    const metaRes = await fetch(`${DRIVE_API_URL}/files/${safeFileId}?fields=parents`, {
       headers: {
         Authorization: `Bearer ${accessToken}`,
       },
@@ -514,11 +540,11 @@ export async function moveFileToFolder(
 
   const removeParam =
     parentsToRemove && parentsToRemove.length > 0
-      ? `&removeParents=${encodeURIComponent(parentsToRemove.join(','))}`
+      ? `&removeParents=${encodeURIComponent(parentsToRemove.map((p) => sanitizeDriveId(p)).join(','))}`
       : '';
 
   const moveRes = await fetch(
-    `${DRIVE_API_URL}/files/${fileId}?addParents=${encodeURIComponent(targetFolderId)}${removeParam}&fields=id,parents`,
+    `${DRIVE_API_URL}/files/${safeFileId}?addParents=${safeTargetFolderId}${removeParam}&fields=id,parents`,
     {
       method: 'PATCH',
       headers: {
@@ -540,7 +566,7 @@ export async function findDriveFile(
   fileName: string,
   preferredFolderId?: string | null
 ): Promise<DriveFileInfo | null> {
-  const safeFileName = fileName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const safeFileName = escapeDriveQueryLiteral(fileName);
   const query = encodeURIComponent(
     `name = '${safeFileName}' and mimeType != '${FOLDER_MIME_TYPE}' and trashed = false`
   );
@@ -651,7 +677,8 @@ export async function organizeCapitalFlowFilesInFolder(accessToken: string): Pro
  * Downloads and parses JSON content from a file ID
  */
 export async function downloadJsonFile<T>(accessToken: string, fileId: string): Promise<T> {
-  const response = await fetch(`${DRIVE_API_URL}/files/${fileId}?alt=media`, {
+  const safeFileId = sanitizeDriveId(fileId);
+  const response = await fetch(`${DRIVE_API_URL}/files/${safeFileId}?alt=media`, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
@@ -684,8 +711,9 @@ export async function saveJsonToDrive<T>(
 
   // If we already have the fileId, perform a PATCH update and ensure it's inside the dedicated folder
   if (existingFileId) {
+    const safeExistingId = sanitizeDriveId(existingFileId);
     const response = await fetch(
-      `${DRIVE_UPLOAD_URL}/files/${existingFileId}?uploadType=media&fields=id,name,modifiedTime,parents`,
+      `${DRIVE_UPLOAD_URL}/files/${safeExistingId}?uploadType=media&fields=id,name,modifiedTime,parents`,
       {
         method: 'PATCH',
         headers: {
@@ -716,8 +744,9 @@ export async function saveJsonToDrive<T>(
   // Check if file already exists in Drive by name
   const existing = await findDriveFile(accessToken, fileName, folder.id);
   if (existing) {
+    const safeFoundId = sanitizeDriveId(existing.id);
     const response = await fetch(
-      `${DRIVE_UPLOAD_URL}/files/${existing.id}?uploadType=media&fields=id,name,modifiedTime,parents`,
+      `${DRIVE_UPLOAD_URL}/files/${safeFoundId}?uploadType=media&fields=id,name,modifiedTime,parents`,
       {
         method: 'PATCH',
         headers: {
@@ -802,7 +831,8 @@ export async function saveJsonToDrive<T>(
  * Delete a file from Google Drive (Requires user confirmation prior to calling)
  */
 export async function deleteDriveFile(accessToken: string, fileId: string): Promise<boolean> {
-  const response = await fetch(`${DRIVE_API_URL}/files/${fileId}`, {
+  const safeFileId = sanitizeDriveId(fileId);
+  const response = await fetch(`${DRIVE_API_URL}/files/${safeFileId}`, {
     method: 'DELETE',
     headers: {
       Authorization: `Bearer ${accessToken}`,

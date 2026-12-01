@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.25.28';
+export const APP_VERSION = '1.26.0';
 
 export type EntryType = 'income' | 'expense' | 'saving';
 
@@ -110,6 +110,8 @@ export interface LoanPayment {
   year?: number;
   period?: string;
   amount: number;
+  interestAmount?: number; // Optional interest portion included in total payment amount
+  principalAmount?: number; // Optional principal portion applied to reduce loan balance (amount - interestAmount)
   source: 'budget_sync' | 'manual_payment';
   budgetEntryId?: string;
   accountId?: string;
@@ -126,7 +128,9 @@ export interface LoanRecord {
   category: string;
   counterparty?: string; // Lender or Borrower name
   principalAmount: number;
-  totalContractAmount: number; // Total fixed payable/receivable amount
+  totalContractAmount: number; // Total fixed payable/receivable amount (or Loan Value when tracking diminishing principal)
+  annualInterestRate?: number; // Optional annual interest rate (% p.a., e.g. 6.25) for automatic periodic interest calculation
+  periodicInsuranceFee?: number; // Optional recurring MRI / Fire Insurance / Fee per installment (0 if loan has no MRI)
   installmentAmount: number; // Fixed periodic installment
   totalInstallments: number; // Total number of fixed installments
   frequency: 'monthly' | 'bi-weekly';

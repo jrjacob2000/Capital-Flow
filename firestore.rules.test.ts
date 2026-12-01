@@ -451,4 +451,109 @@ describe('Firestore Security Rules & Dirty Dozen Verification', () => {
     assert.equal(evaluateWorkspaceGet('user_123', null), 'PERMISSION_DENIED');
     assert.equal(evaluateBudgetGet('user_123', '2026', null), 'PERMISSION_DENIED');
   });
+
+  it('probes outgoing LoanRecord (annualInterestRate, periodicInsuranceFee) and LoanPayment (interestAmount, principalAmount) payloads against workspace and budget security rules', () => {
+    const ownerAuth: MockAuth = { uid: 'user_123', token: { email_verified: true } };
+    const sampleLedgerPayload = {
+      version: '1.25.34',
+      lastUpdated: '2026-12-01T00:00:00.000Z',
+      currency: '₱',
+      initialCapital: 500000,
+      currentTotalCapital: 465662.69,
+      isDefaultStarterData: false,
+      accounts: [
+        {
+          id: 'acc-checking',
+          name: 'Checking Account',
+          type: 'Checking',
+          balance: 465662.69,
+          color: '#4f46e5',
+        },
+      ],
+      transactions: [
+        {
+          id: 'tx-loan-19',
+          date: '2026-10-15',
+          year: 2026,
+          period: 'Oct',
+          amount: 34337.31,
+          accountId: 'acc-checking',
+          accountName: 'Checking Account',
+          source: 'withdrawal',
+          category: 'PDC Fund',
+          note: 'Loan Payment: Pag-IBIG Housing Loan [Principal: 8555.18, Interest: 25782.13]',
+          runningTotalCapital: 465662.69,
+        },
+      ],
+      loans: [
+        {
+          id: 'loan-pagibig-1',
+          name: 'Pag-IBIG Housing Loan',
+          direction: 'borrowed',
+          category: 'Housing / Mortgage',
+          principalAmount: 4778820,
+          totalContractAmount: 4778820,
+          annualInterestRate: 6.25,
+          periodicInsuranceFee: 1656.15,
+          installmentAmount: 34337.31,
+          totalInstallments: 276,
+          frequency: 'monthly',
+          biweeklyPeriod: 'both',
+          initialPaidAmount: 146631.2,
+          initialInstallmentsPaid: 18,
+          startDate: '2025-04-01',
+          status: 'active',
+          payments: [
+            {
+              id: 'lpay-19',
+              loanId: 'loan-pagibig-1',
+              date: '2026-10-15',
+              year: 2026,
+              period: 'Oct',
+              amount: 34337.31,
+              interestAmount: 25782.13,
+              principalAmount: 8555.18,
+              source: 'manual_payment',
+              accountId: 'acc-checking',
+              accountName: 'Checking Account',
+              fundCategory: 'PDC Fund',
+              ledgerTransactionId: 'tx-loan-19',
+              note: '19th Monthly Amortization',
+            },
+          ],
+          createdAt: '2025-04-01T00:00:00.000Z',
+          updatedAt: '2026-10-15T00:00:00.000Z',
+        },
+      ],
+    };
+
+    const workspaceDoc = {
+      ownerId: 'user_123',
+      activeYear: 2026,
+      frequency: 'monthly',
+      currency: '₱',
+      knownYears: [2026],
+      templateData: {
+        version: '1.25.34',
+        lastUpdated: '2026-12-01T00:00:00.000Z',
+        isPersonalizedTemplate: true,
+        isDefaultStarterData: false,
+        customCategories: { expense: ['Loans'], income: [], saving: ['PDC Fund'] },
+        itemTemplates: [],
+      },
+      ledgerData: sampleLedgerPayload,
+      createdAt: REQUEST_TIME,
+      updatedAt: REQUEST_TIME,
+    };
+
+    assert.equal(evaluateWorkspaceCreate('user_123', ownerAuth, workspaceDoc), 'ALLOWED');
+    assert.equal(
+      evaluateWorkspaceUpdate('user_123', ownerAuth, workspaceDoc, {
+        ledgerData: sampleLedgerPayload,
+        updatedAt: REQUEST_TIME,
+      }),
+      'ALLOWED'
+    );
+  });
 });
+

@@ -1527,6 +1527,7 @@ export default function App() {
     loanId: string,
     paymentData: {
       amount: number;
+      interestAmount?: number;
       date: string;
       note: string;
       recordInBudget?: boolean;
@@ -1557,9 +1558,18 @@ export default function App() {
     const deductedAcc = paymentData.deductFromAccountId
       ? updatedLedger.accounts.find((a) => a.id === paymentData.deductFromAccountId)
       : undefined;
+    const safeInterest =
+      paymentData.interestAmount && paymentData.interestAmount > 0
+        ? Math.min(paymentData.amount, paymentData.interestAmount)
+        : 0;
+    const principalApplied = Math.max(0, paymentData.amount - safeInterest);
     showToast(
       `Recorded ₱${paymentData.amount.toLocaleString()} for "${loan.name}"${
-        deductedAcc ? ` (deducted from ${deductedAcc.name})` : ''
+        safeInterest > 0
+          ? ` (₱${principalApplied.toLocaleString()} principal + ₱${safeInterest.toLocaleString()} interest)`
+          : ''
+      }${
+        deductedAcc ? ` — deducted from ${deductedAcc.name}` : ''
       }${linkedBudgetEntryId ? ` & logged in ${resolvedPeriod} Budget Sheet` : ''}`
     );
   };

@@ -25,7 +25,12 @@ import {
   MONTH_NAMES,
   BIWEEKLY_PERIODS,
 } from '../services/sampleData';
-import { computePeriodProjectedSurplus, formatCurrency, roundCurrency } from '../utils/budgetCalculations';
+import {
+  computePeriodProjectedSurplus,
+  formatCurrency,
+  getLoanPaymentPrincipalPortion,
+  roundCurrency,
+} from '../utils/budgetCalculations';
 import { CashflowChart } from './charts/CashflowChart';
 import { CapitalGrowthChart } from './charts/CapitalGrowthChart';
 import { CategoryDonutChart } from './charts/CategoryDonutChart';
@@ -488,7 +493,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     loans.forEach((ln) => {
       const paymentsSum = roundCurrency(
-        (ln.payments || []).reduce((sum, p) => roundCurrency(sum + (p.amount || 0)), 0)
+        (ln.payments || []).reduce(
+          (sum, p) => roundCurrency(sum + getLoanPaymentPrincipalPortion(p)),
+          0
+        )
       );
       const totalPaid = roundCurrency((ln.initialPaidAmount || 0) + paymentsSum);
       const totalContract = roundCurrency(ln.totalContractAmount || 0);

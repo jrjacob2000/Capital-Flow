@@ -284,6 +284,176 @@ export function computeAnnualTargetFromTemplate(
 }
 
 /**
+ * Computes the effective principal/contract amount reduced by a LoanPayment.
+ * When `interestAmount` is specified on a payment (e.g., an amortization payment where
+ * the loan's Remaining Balance tracks principal balance, while the full check/amortization
+ * `amount` is deducted from the Bank Account & Goal Fund), only `amount - interestAmount`
+ * reduces the loan's Remaining Balance.
+ */
+export function getLoanPaymentPrincipalPortion(payment: {
+  amount?: number;
+  interestAmount?: number;
+}): number {
+  const amt = roundCurrency(Number(payment?.amount) || 0);
+  if (amt <= 0) return amt;
+  const interest = roundCurrency(
+    Math.max(0, Math.min(amt, Number(payment?.interestAmount) || 0))
+  );
+  return roundCurrency(Math.max(0, amt - interest));
+}
+
+/**
+ * Computes the diminishing-balance periodic interest for an amortizing loan given its current
+ * remaining principal balance and annual interest rate (% p.a.).
+ */
+export function computePeriodicLoanInterest(
+  remainingBalance: number,
+  annualInterestRate?: number,
+  frequency: 'monthly' | 'bi-weekly' = 'monthly',
+  biweeklyPeriod: 'P1' | 'P2' | 'both' = 'both'
+): number {
+  const bal = Math.max(0, Number(remainingBalance) || 0);
+  const rate = Math.max(0, Number(annualInterestRate) || 0);
+  if (bal <= 0 || rate <= 0) return 0;
+  const periodsPerYear = frequency === 'bi-weekly' && biweeklyPeriod === 'both' ? 24 : 12;
+  return roundCurrency((bal * (rate / 100)) / periodsPerYear);
+}
+
+/**
+ * Computes the standard diminishing-balance P&I annuity and simulates `termsPaid` installments
+ * from the original loan principal (`principalAmount`), returning the exact remaining
+ * principal balance and prior principal paid (matching Pag-IBIG / bank amortization schedules).
+ */
+export function computeAmortizingLoanScheduleSummary(
+  principalAmount: number,
+  annualInterestRate: number,
+  totalInstallments: number,
+  termsPaid: number = 0,
+  frequency: 'monthly' | 'bi-weekly' = 'monthly',
+  biweeklyPeriod: 'P1' | 'P2' | 'both' = 'both'
+): {
+  baseAnnuityPI: number;
+  outstandingBalance: number;
+  priorPrincipalPaid: number;
+} {
+  const principal = roundCurrency(Math.max(0, Number(principalAmount) || 0));
+  const annualRate = Math.max(0, Number(annualInterestRate) || 0);
+  const totalTerms = Math.max(1, Math.floor(Number(totalInstallments) || 1));
+  const paidCount = Math.max(0, Math.min(totalTerms, Math.floor(Number(termsPaid) || 0)));
+
+  if (principal <= 0 || annualRate <= 0) {
+    return {
+      baseAnnuityPI: 0,
+      outstandingBalance: principal,
+      priorPrincipalPaid: 0,
+    };
+  }
+
+  const periodsPerYear = frequency === 'bi-weekly' && biweeklyPeriod === 'both' ? 24 : 12;
+  const r = annualRate / 100 / periodsPerYear;
+  const pow = Math.pow(1 + r, totalTerms);
+  const exactAnnuity = (principal * (r * pow)) / (pow - 1);
+  const baseAnnuityPI = Math.ceil(exactAnnuity * 100) / 100;
+
+  let balance = principal;
+  for (let i = 1; i <= paidCount; i++) {
+    const interest = roundCurrency(balance * r);
+    const principalPortion = roundCurrency(Math.max(0, baseAnnuityPI - interest));
+    balance = roundCurrency(Math.max(0, balance - principalPortion));
+  }
+
+  const priorPrincipalPaid = roundCurrency(Math.max(0, principal - balance));
+  return {
+    baseAnnuityPI,
+    outstandingBalance: balance,
+    priorPrincipalPaid,
+  };
+}
+
+/**
+ * Computes the complete periodic amortization breakdown (Pure Interest, Monthly Insurance/MRI/Fees,
+ * Total Non-Principal Deduction, and Principal Applied) for a loan payment.
+ * Uses the remaining principal balance and remaining terms so it stays accurate both initially
+ * and after interest-rate repricing.
+ */
+export function computePeriodicLoanBreakdown(params: {
+  remainingBalance: number;
+  annualInterestRate?: number;
+  periodicInsuranceFee?: number;
+  remainingTerms?: number;
+  installmentAmount?: number;
+  frequency?: 'monthly' | 'bi-weekly';
+  biweeklyPeriod?: 'P1' | 'P2' | 'both';
+}): {
+  interestOnly: number;
+  insuranceAndFees: number;
+  inferredInsuranceAndFees: number;
+  totalNonPrincipal: number;
+  baseAnnuityPI: number;
+  principalPortion: number;
+} {
+  const bal = roundCurrency(Math.max(0, Number(params.remainingBalance) || 0));
+  const annualRate = Math.max(0, Number(params.annualInterestRate) || 0);
+  const instAmt = roundCurrency(Math.max(0, Number(params.installmentAmount) || 0));
+  const remTerms = Math.max(0, Math.floor(Number(params.remainingTerms) || 0));
+  const frequency = params.frequency || 'monthly';
+  const biweeklyPeriod = params.biweeklyPeriod || 'both';
+  const hasExplicitMri =
+    params.periodicInsuranceFee !== undefined &&
+    params.periodicInsuranceFee !== null &&
+    !Number.isNaN(Number(params.periodicInsuranceFee));
+  const explicitMri = hasExplicitMri
+    ? roundCurrency(Math.max(0, Number(params.periodicInsuranceFee) || 0))
+    : undefined;
+
+  if (bal <= 0 || (annualRate <= 0 && !explicitMri)) {
+    return {
+      interestOnly: 0,
+      insuranceAndFees: 0,
+      inferredInsuranceAndFees: 0,
+      totalNonPrincipal: 0,
+      baseAnnuityPI: instAmt,
+      principalPortion: instAmt,
+    };
+  }
+
+  const periodsPerYear = frequency === 'bi-weekly' && biweeklyPeriod === 'both' ? 24 : 12;
+  const r = annualRate / 100 / periodsPerYear;
+  const interestOnly = annualRate > 0 ? roundCurrency(bal * r) : 0;
+
+  let baseAnnuityPI = instAmt;
+  if (annualRate > 0 && remTerms > 0) {
+    const pow = Math.pow(1 + r, remTerms);
+    if (pow > 1) {
+      const exactAnnuity = (bal * (r * pow)) / (pow - 1);
+      baseAnnuityPI = Math.ceil(exactAnnuity * 100) / 100;
+    }
+  }
+
+  const inferredInsuranceAndFees =
+    annualRate > 0 && instAmt > baseAnnuityPI + 0.005
+      ? roundCurrency(instAmt - baseAnnuityPI)
+      : 0;
+
+  // Use explicit periodicInsuranceFee if provided (including 0 when the user specifies no MRI);
+  // otherwise fall back to inferred difference (Installment - Base P&I) for legacy/auto-detected loans.
+  const insuranceAndFees =
+    explicitMri !== undefined ? explicitMri : inferredInsuranceAndFees;
+  const totalNonPrincipal = roundCurrency(interestOnly + insuranceAndFees);
+  const effectiveInstallment = instAmt > 0 ? instAmt : baseAnnuityPI;
+  const principalPortion = roundCurrency(Math.max(0, effectiveInstallment - totalNonPrincipal));
+
+  return {
+    interestOnly,
+    insuranceAndFees,
+    inferredInsuranceAndFees,
+    totalNonPrincipal,
+    baseAnnuityPI,
+    principalPortion,
+  };
+}
+
+/**
  * Computes derived loan metrics including remaining balance, completion status,
  * installment progress, and normalized monthly commitment.
  */
@@ -291,10 +461,26 @@ export function computeLoanMetrics(
   loan: LoanRecord,
   itemTemplates: BudgetItemTemplate[] = []
 ) {
-  const paymentsSum = (loan.payments || []).reduce((sum, p) => sum + (p.amount || 0), 0);
-  const totalPaid = (loan.initialPaidAmount || 0) + paymentsSum;
-  const totalContract = loan.totalContractAmount || 0;
-  const remainingBalance = Math.max(0, totalContract - totalPaid);
+  const paymentsSum = roundCurrency(
+    (loan.payments || []).reduce(
+      (sum, p) => roundCurrency(sum + getLoanPaymentPrincipalPortion(p)),
+      0
+    )
+  );
+  const totalInterestPaid = roundCurrency(
+    (loan.payments || []).reduce((sum, p) => {
+      const amt = roundCurrency(Math.max(0, Number(p.amount) || 0));
+      const interest = roundCurrency(Math.max(0, Math.min(amt, Number(p.interestAmount) || 0)));
+      return roundCurrency(sum + interest);
+    }, 0)
+  );
+  const totalCashPaid = roundCurrency(
+    (loan.initialPaidAmount || 0) +
+      (loan.payments || []).reduce((sum, p) => roundCurrency(sum + (p.amount || 0)), 0)
+  );
+  const totalPaid = roundCurrency((loan.initialPaidAmount || 0) + paymentsSum);
+  const totalContract = roundCurrency(loan.totalContractAmount || 0);
+  const remainingBalance = Math.max(0, roundCurrency(totalContract - totalPaid));
   const progressPct = totalContract > 0 ? Math.min(100, (totalPaid / totalContract) * 100) : 0;
 
   const recordedPaymentsCount = (loan.payments || []).length;
@@ -333,6 +519,8 @@ export function computeLoanMetrics(
   return {
     paymentsSum,
     totalPaid,
+    totalInterestPaid,
+    totalCashPaid,
     totalContract,
     remainingBalance,
     progressPct,

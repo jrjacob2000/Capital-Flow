@@ -41,6 +41,10 @@ import {
   sortLedgerTransactionsForAggregation,
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
+  getLoanPaymentPrincipalPortion,
+  computePeriodicLoanInterest,
+  computeAmortizingLoanScheduleSummary,
+  computePeriodicLoanBreakdown,
 } from '../utils/budgetCalculations';
 
 interface LoansViewProps {
@@ -58,6 +62,7 @@ interface LoansViewProps {
     loanId: string,
     paymentData: {
       amount: number;
+      interestAmount?: number;
       date: string;
       note: string;
       recordInBudget?: boolean;
@@ -113,6 +118,9 @@ export const LoansView: React.FC<LoansViewProps> = ({
   const [formCounterparty, setFormCounterparty] = useState('');
   const [formCategory, setFormCategory] = useState(BORROWED_CATEGORIES[0]);
   const [formPrincipal, setFormPrincipal] = useState('');
+  const [formAnnualInterestRate, setFormAnnualInterestRate] = useState('');
+  const [formPeriodicInsuranceFee, setFormPeriodicInsuranceFee] = useState('');
+  const [isMriManuallyEdited, setIsMriManuallyEdited] = useState(false);
   const [formInstallmentAmount, setFormInstallmentAmount] = useState('');
   const [formTotalInstallments, setFormTotalInstallments] = useState('12');
   const [formTotalContract, setFormTotalContract] = useState('');
@@ -120,6 +128,7 @@ export const LoansView: React.FC<LoansViewProps> = ({
   const [formBiweeklyPeriod, setFormBiweeklyPeriod] = useState<'P1' | 'P2' | 'both'>('both');
   const [formInitialTermsPaid, setFormInitialTermsPaid] = useState('0');
   const [formInitialAmountPaid, setFormInitialAmountPaid] = useState('0');
+  const [formOutstandingBalance, setFormOutstandingBalance] = useState('');
   const [formStartDate, setFormStartDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [formDueDay, setFormDueDay] = useState('');
   const [formNotes, setFormNotes] = useState('');
@@ -129,6 +138,7 @@ export const LoansView: React.FC<LoansViewProps> = ({
   // Record Payment / Collection Modal State
   const [paymentModalLoan, setPaymentModalLoan] = useState<LoanRecord | null>(null);
   const [payAmount, setPayAmount] = useState('');
+  const [payInterestAmount, setPayInterestAmount] = useState('');
   const [payDate, setPayDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [payNote, setPayNote] = useState('');
   const [payRecordInBudget, setPayRecordInBudget] = useState(true);
@@ -432,7 +442,21 @@ export const LoansView: React.FC<LoansViewProps> = ({
   // Helper to compute derived loan metrics
   const getLoanMetrics = (loan: LoanRecord) => {
     const paymentsSum = roundCurrency(
-      (loan.payments || []).reduce((sum, p) => roundCurrency(sum + (p.amount || 0)), 0)
+      (loan.payments || []).reduce(
+        (sum, p) => roundCurrency(sum + getLoanPaymentPrincipalPortion(p)),
+        0
+      )
+    );
+    const totalInterestPaid = roundCurrency(
+      (loan.payments || []).reduce((sum, p) => {
+        const amt = roundCurrency(Math.max(0, Number(p.amount) || 0));
+        const interest = roundCurrency(Math.max(0, Math.min(amt, Number(p.interestAmount) || 0)));
+        return roundCurrency(sum + interest);
+      }, 0)
+    );
+    const totalCashPaid = roundCurrency(
+      (loan.initialPaidAmount || 0) +
+        (loan.payments || []).reduce((sum, p) => roundCurrency(sum + (p.amount || 0)), 0)
     );
     const totalPaid = roundCurrency((loan.initialPaidAmount || 0) + paymentsSum);
     const totalContract = roundCurrency(loan.totalContractAmount || 0);
@@ -478,6 +502,8 @@ export const LoansView: React.FC<LoansViewProps> = ({
     return {
       paymentsSum,
       totalPaid,
+      totalInterestPaid,
+      totalCashPaid,
       totalContract,
       remainingBalance,
       progressPct,
@@ -587,6 +613,9 @@ export const LoansView: React.FC<LoansViewProps> = ({
     setFormCounterparty('');
     setFormCategory(defaultDir === 'borrowed' ? BORROWED_CATEGORIES[0] : LENT_CATEGORIES[0]);
     setFormPrincipal('');
+    setFormAnnualInterestRate('');
+    setFormPeriodicInsuranceFee('');
+    setIsMriManuallyEdited(false);
     setFormInstallmentAmount('');
     setFormTotalInstallments('12');
     setFormTotalContract('');
@@ -594,6 +623,7 @@ export const LoansView: React.FC<LoansViewProps> = ({
     setFormBiweeklyPeriod('both');
     setFormInitialTermsPaid('0');
     setFormInitialAmountPaid('0');
+    setFormOutstandingBalance('');
     setFormStartDate(new Date().toISOString().split('T')[0]);
     setFormDueDay('');
     setFormNotes('');
@@ -604,24 +634,95 @@ export const LoansView: React.FC<LoansViewProps> = ({
 
   // Open Edit Loan Modal
   const handleOpenEditModal = (loan: LoanRecord) => {
+    const m = getLoanMetrics(loan);
     setEditingLoan(loan);
     setFormDirection(loan.direction);
     setFormName(loan.name);
     setFormCounterparty(loan.counterparty || '');
     setFormCategory(loan.category || (loan.direction === 'borrowed' ? BORROWED_CATEGORIES[0] : LENT_CATEGORIES[0]));
-    setFormPrincipal(String(loan.principalAmount || ''));
+    const unifiedLoanValue = String(loan.totalContractAmount || loan.principalAmount || '');
+    setFormPrincipal(unifiedLoanValue);
+    setFormAnnualInterestRate(
+      loan.annualInterestRate && loan.annualInterestRate > 0 ? String(loan.annualInterestRate) : ''
+    );
+    if (loan.periodicInsuranceFee !== undefined) {
+      setFormPeriodicInsuranceFee(
+        loan.periodicInsuranceFee > 0 ? String(loan.periodicInsuranceFee) : ''
+      );
+      setIsMriManuallyEdited(true);
+    } else if (loan.annualInterestRate && loan.annualInterestRate > 0) {
+      const b = computePeriodicLoanBreakdown({
+        remainingBalance: m.remainingBalance,
+        annualInterestRate: loan.annualInterestRate,
+        remainingTerms: m.remainingTerms,
+        installmentAmount: loan.installmentAmount,
+        frequency: loan.frequency,
+        biweeklyPeriod: loan.biweeklyPeriod,
+      });
+      setFormPeriodicInsuranceFee(
+        b.inferredInsuranceAndFees > 0 ? String(b.inferredInsuranceAndFees) : ''
+      );
+      setIsMriManuallyEdited(false);
+    } else {
+      setFormPeriodicInsuranceFee('');
+      setIsMriManuallyEdited(false);
+    }
     setFormInstallmentAmount(String(loan.installmentAmount || ''));
     setFormTotalInstallments(String(loan.totalInstallments || '12'));
-    setFormTotalContract(String(loan.totalContractAmount || ''));
+    setFormTotalContract(unifiedLoanValue);
     setFormFrequency(loan.frequency || 'monthly');
     setFormBiweeklyPeriod(loan.biweeklyPeriod || 'both');
     setFormInitialTermsPaid(String(loan.initialInstallmentsPaid || 0));
     setFormInitialAmountPaid(String(loan.initialPaidAmount || 0));
+    setFormOutstandingBalance(
+      loan.totalContractAmount > 0
+        ? String(roundCurrency(Math.max(0, loan.totalContractAmount - (loan.initialPaidAmount || 0))))
+        : ''
+    );
     setFormStartDate(loan.startDate || new Date().toISOString().split('T')[0]);
     setFormDueDay(loan.dueDay || '');
     setFormNotes(loan.notes || '');
-    setFormSyncTemplate(getLoanMetrics(loan).hasLinkedTemplate);
+    setFormSyncTemplate(m.hasLinkedTemplate);
     setIsLoanModalOpen(true);
+  };
+
+  const applyAmortizingScheduleIfApplicable = (
+    prinStr: string,
+    rateStr: string,
+    totalTermsStr: string,
+    initTermsStr: string,
+    freq: 'monthly' | 'bi-weekly' = formFrequency,
+    biweekly: 'P1' | 'P2' | 'both' = formBiweeklyPeriod,
+    instStr: string = formInstallmentAmount
+  ): boolean => {
+    const rateNum = parseFloat(rateStr);
+    const prinNum = parseFloat(prinStr) || parseFloat(formTotalContract);
+    const totalTermsNum = parseInt(totalTermsStr, 10);
+    const initTermsNum = parseInt(initTermsStr, 10);
+    if (!isNaN(rateNum) && rateNum > 0 && !isNaN(prinNum) && prinNum > 0 && !isNaN(totalTermsNum) && totalTermsNum > 0) {
+      const safeInitTerms = !isNaN(initTermsNum) && initTermsNum >= 0 ? initTermsNum : 0;
+      const summary = computeAmortizingLoanScheduleSummary(
+        prinNum,
+        rateNum,
+        totalTermsNum,
+        safeInitTerms,
+        freq,
+        biweekly
+      );
+      setFormTotalContract(String(roundCurrency(prinNum)));
+      setFormOutstandingBalance(String(summary.outstandingBalance));
+      setFormInitialAmountPaid(String(summary.priorPrincipalPaid));
+      if (!isMriManuallyEdited) {
+        const instNum = parseFloat(instStr) || 0;
+        const inferredMri =
+          instNum > summary.baseAnnuityPI + 0.005
+            ? roundCurrency(instNum - summary.baseAnnuityPI)
+            : 0;
+        setFormPeriodicInsuranceFee(inferredMri > 0 ? String(inferredMri) : '');
+      }
+      return true;
+    }
+    return false;
   };
 
   // Auto-compute Total Contract Amount when Fixed Installment or Total Installments changes
@@ -629,23 +730,122 @@ export const LoansView: React.FC<LoansViewProps> = ({
     setFormInstallmentAmount(newInstallmentStr);
     setFormTotalInstallments(newTermsStr);
 
+    if (
+      !editingLoan &&
+      applyAmortizingScheduleIfApplicable(
+        formPrincipal,
+        formAnnualInterestRate,
+        newTermsStr,
+        formInitialTermsPaid,
+        formFrequency,
+        formBiweeklyPeriod,
+        newInstallmentStr
+      )
+    ) {
+      return;
+    }
+
+    const hasInterestRate = (parseFloat(formAnnualInterestRate) || 0) > 0;
+    if (hasInterestRate) return;
+
     const inst = parseFloat(newInstallmentStr);
     const terms = parseInt(newTermsStr, 10);
     if (!isNaN(inst) && inst > 0 && !isNaN(terms) && terms > 0) {
-      setFormTotalContract(String(Math.round(inst * terms * 100) / 100));
+      const nextContract = roundCurrency(inst * terms);
+      setFormTotalContract(String(nextContract));
+      setFormPrincipal(String(nextContract));
       const initTerms = parseInt(formInitialTermsPaid, 10);
-      if (!isNaN(initTerms) && initTerms >= 0) {
-        setFormInitialAmountPaid(String(Math.round(inst * initTerms * 100) / 100));
+      if (!isNaN(initTerms) && initTerms >= 0 && !formOutstandingBalance) {
+        const nextInitPaid = roundCurrency(inst * initTerms);
+        setFormInitialAmountPaid(String(nextInitPaid));
       }
     }
   };
 
   const handleInitialTermsChange = (newInitTermsStr: string) => {
     setFormInitialTermsPaid(newInitTermsStr);
+    if (
+      applyAmortizingScheduleIfApplicable(
+        formPrincipal,
+        formAnnualInterestRate,
+        formTotalInstallments,
+        newInitTermsStr
+      )
+    ) {
+      return;
+    }
+
+    const hasInterestRate = (parseFloat(formAnnualInterestRate) || 0) > 0;
+    if (hasInterestRate || formOutstandingBalance) return;
+
     const initTerms = parseInt(newInitTermsStr, 10);
     const inst = parseFloat(formInstallmentAmount);
     if (!isNaN(initTerms) && initTerms >= 0 && !isNaN(inst) && inst > 0) {
-      setFormInitialAmountPaid(String(Math.round(initTerms * inst * 100) / 100));
+      setFormInitialAmountPaid(String(roundCurrency(initTerms * inst)));
+    }
+  };
+
+  const handlePrincipalChange = (newPrincipalStr: string) => {
+    setFormPrincipal(newPrincipalStr);
+    setFormTotalContract(newPrincipalStr);
+    if (
+      applyAmortizingScheduleIfApplicable(
+        newPrincipalStr,
+        formAnnualInterestRate,
+        formTotalInstallments,
+        formInitialTermsPaid
+      )
+    ) {
+      return;
+    }
+    const prinNum = parseFloat(newPrincipalStr);
+    if (!isNaN(prinNum) && prinNum > 0) {
+      const outBal = parseFloat(formOutstandingBalance);
+      if (!isNaN(outBal) && outBal >= 0) {
+        setFormInitialAmountPaid(String(roundCurrency(Math.max(0, prinNum - outBal))));
+      }
+    }
+  };
+
+  const handleAnnualInterestRateChange = (newRateStr: string) => {
+    setFormAnnualInterestRate(newRateStr);
+    if (editingLoan && (editingLoan.payments || []).length > 0) return;
+    if (
+      applyAmortizingScheduleIfApplicable(
+        formPrincipal || formTotalContract,
+        newRateStr,
+        formTotalInstallments,
+        formInitialTermsPaid
+      )
+    ) {
+      return;
+    }
+    const rateNum = parseFloat(newRateStr);
+    const prinNum = parseFloat(formPrincipal);
+    if (!isNaN(rateNum) && rateNum > 0 && !isNaN(prinNum) && prinNum > 0) {
+      setFormTotalContract(String(roundCurrency(prinNum)));
+      const outBal = parseFloat(formOutstandingBalance);
+      if (!isNaN(outBal) && outBal >= 0) {
+        setFormInitialAmountPaid(String(roundCurrency(Math.max(0, prinNum - outBal))));
+      }
+    }
+  };
+
+  const handleOutstandingBalanceChange = (newOutBalStr: string) => {
+    setFormOutstandingBalance(newOutBalStr);
+    const outBal = parseFloat(newOutBalStr);
+    const baseContract = parseFloat(formTotalContract) || parseFloat(formPrincipal) || 0;
+    if (!isNaN(outBal) && outBal >= 0 && baseContract > 0) {
+      setFormInitialAmountPaid(String(roundCurrency(Math.max(0, baseContract - outBal))));
+    }
+  };
+
+  const handleInitialAmountPaidChange = (newPaidStr: string) => {
+    setFormInitialAmountPaid(newPaidStr);
+    const paidNum = parseFloat(newPaidStr);
+    const baseContract = parseFloat(formTotalContract) || parseFloat(formPrincipal) || 0;
+    if (!isNaN(paidNum) && paidNum >= 0 && baseContract > 0) {
+      setFormOutstandingBalance(String(roundCurrency(Math.max(0, baseContract - paidNum))));
     }
   };
 
@@ -659,16 +859,22 @@ export const LoansView: React.FC<LoansViewProps> = ({
 
     const instAmt = Math.max(0, parseFloat(formInstallmentAmount) || 0);
     const totalTerms = Math.max(1, parseInt(formTotalInstallments, 10) || 1);
+    const annualRate = Math.max(0, parseFloat(formAnnualInterestRate) || 0);
+    const periodicMri = roundCurrency(Math.max(0, parseFloat(formPeriodicInsuranceFee) || 0));
+    const parsedPrincipal = Math.max(0, parseFloat(formTotalContract) || parseFloat(formPrincipal) || 0);
     const totalContract = Math.max(
       0,
-      parseFloat(formTotalContract) || Math.round(instAmt * totalTerms * 100) / 100
+      parsedPrincipal || Math.round(instAmt * totalTerms * 100) / 100
     );
-    const principal = Math.max(0, parseFloat(formPrincipal) || totalContract);
+    const principal = totalContract;
     const initialPaid = Math.max(0, parseFloat(formInitialAmountPaid) || 0);
     const initialTerms = Math.max(0, parseInt(formInitialTermsPaid, 10) || 0);
 
     const existingPayments = editingLoan ? editingLoan.payments || [] : [];
-    const paymentsSum = existingPayments.reduce((s, p) => s + (p.amount || 0), 0);
+    const paymentsSum = existingPayments.reduce(
+      (s, p) => roundCurrency(s + getLoanPaymentPrincipalPortion(p)),
+      0
+    );
     const isCompleted = totalContract > 0 && initialPaid + paymentsSum + 0.005 >= totalContract;
 
     const nowIso = new Date().toISOString();
@@ -680,6 +886,8 @@ export const LoansView: React.FC<LoansViewProps> = ({
       counterparty: formCounterparty.trim() || undefined,
       principalAmount: principal,
       totalContractAmount: totalContract,
+      ...(annualRate > 0 ? { annualInterestRate: annualRate } : {}),
+      ...(annualRate > 0 || periodicMri > 0 ? { periodicInsuranceFee: periodicMri } : {}),
       installmentAmount: instAmt,
       totalInstallments: totalTerms,
       frequency: formFrequency,
@@ -709,11 +917,26 @@ export const LoansView: React.FC<LoansViewProps> = ({
     const m = getLoanMetrics(loan);
     const defaultPay =
       loan.installmentAmount > 0
-        ? Math.min(loan.installmentAmount, m.remainingBalance || loan.installmentAmount)
+        ? loan.installmentAmount
         : m.remainingBalance;
+
+    const breakdown = computePeriodicLoanBreakdown({
+      remainingBalance: m.remainingBalance,
+      annualInterestRate: loan.annualInterestRate,
+      periodicInsuranceFee: loan.periodicInsuranceFee,
+      remainingTerms: m.remainingTerms,
+      installmentAmount: defaultPay,
+      frequency: loan.frequency,
+      biweeklyPeriod: loan.biweeklyPeriod,
+    });
+    const clampedAutoInterest =
+      breakdown.totalNonPrincipal > 0 && defaultPay > 0
+        ? roundCurrency(Math.min(defaultPay, breakdown.totalNonPrincipal))
+        : breakdown.totalNonPrincipal;
 
     setPaymentModalLoan(loan);
     setPayAmount(defaultPay > 0 ? String(defaultPay) : '');
+    setPayInterestAmount(clampedAutoInterest > 0 ? String(clampedAutoInterest) : '');
     setPayDate(new Date().toISOString().split('T')[0]);
     setPayNote(
       loan.direction === 'borrowed'
@@ -735,8 +958,15 @@ export const LoansView: React.FC<LoansViewProps> = ({
     const amt = parseFloat(payAmount);
     if (isNaN(amt) || amt <= 0) return;
 
+    const rawInterest = parseFloat(payInterestAmount);
+    const interestAmt =
+      !isNaN(rawInterest) && rawInterest > 0
+        ? roundCurrency(Math.min(amt, rawInterest))
+        : undefined;
+
     onRecordLoanPayment(paymentModalLoan.id, {
       amount: amt,
+      interestAmount: interestAmt,
       date: payDate || new Date().toISOString().split('T')[0],
       note: payNote.trim() || `${paymentModalLoan.name} payment`,
       recordInBudget: payRecordInBudget,
@@ -1068,11 +1298,20 @@ export const LoansView: React.FC<LoansViewProps> = ({
                     </div>
                     <div className="text-right font-mono tabular-nums">
                       <span className="text-[11px] text-slate-400 dark:text-slate-500 block">
-                        {isBorrowed ? 'Paid / Total Contract' : 'Collected / Total'}
+                        {isBorrowed
+                          ? m.totalInterestPaid > 0
+                            ? 'Principal Paid / Total'
+                            : 'Paid / Total Contract'
+                          : 'Collected / Total'}
                       </span>
                       <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                         {currencySymbol}{formatNumber(m.totalPaid)} / {currencySymbol}{formatNumber(m.totalContract)}
                       </span>
+                      {m.totalInterestPaid > 0 && (
+                        <span className="text-[10px] text-amber-600 dark:text-amber-400 block">
+                          +{currencySymbol}{formatNumber(m.totalInterestPaid)} interest paid
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -1183,53 +1422,69 @@ export const LoansView: React.FC<LoansViewProps> = ({
                         </div>
                       )}
                       {sortedPayments.length > 0 ? (
-                        sortedPayments.map((pay) => (
-                          <div
-                            key={pay.id}
-                            className="flex items-center justify-between gap-2 text-[11px] py-1.5 px-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/60"
-                          >
-                            <div className="min-w-0">
-                              <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                                {pay.note || 'Installment payment'}
-                              </div>
-                              <div className="text-[10px] text-slate-400 flex items-center gap-1 flex-wrap font-mono tabular-nums">
-                                <span>{pay.date}</span>
-                                <span aria-hidden="true">&middot;</span>
-                                <span>
-                                  {pay.source === 'budget_sync' ? 'Budget Sheet Sync' : 'Direct Entry'}
-                                </span>
-                                {(pay.accountName || pay.accountId) && (
-                                  <>
-                                    <span aria-hidden="true">&middot;</span>
-                                    <span className="text-indigo-600 dark:text-indigo-400 font-sans font-medium truncate">
-                                      {pay.accountName ||
-                                        ledger.accounts.find((a) => a.id === pay.accountId)?.name ||
-                                        'Bank Account'}
-                                      {pay.fundCategory &&
-                                      pay.fundCategory.trim().toLowerCase() !==
-                                        'general reserves / starting capital'
-                                        ? ` (${pay.fundCategory})`
-                                        : ''}
-                                    </span>
-                                  </>
+                        sortedPayments.map((pay) => {
+                          const hasInterestSplit = Boolean(pay.interestAmount && pay.interestAmount > 0);
+                          const principalPortion = getLoanPaymentPrincipalPortion(pay);
+                          return (
+                            <div
+                              key={pay.id}
+                              className="flex items-center justify-between gap-2 text-[11px] py-1.5 px-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                                  {pay.note || 'Installment payment'}
+                                </div>
+                                <div className="text-[10px] text-slate-400 flex items-center gap-1 flex-wrap font-mono tabular-nums">
+                                  <span>{pay.date}</span>
+                                  <span aria-hidden="true">&middot;</span>
+                                  <span>
+                                    {pay.source === 'budget_sync' ? 'Budget Sheet Sync' : 'Direct Entry'}
+                                  </span>
+                                  {(pay.accountName || pay.accountId) && (
+                                    <>
+                                      <span aria-hidden="true">&middot;</span>
+                                      <span className="text-indigo-600 dark:text-indigo-400 font-sans font-medium truncate">
+                                        {pay.accountName ||
+                                          ledger.accounts.find((a) => a.id === pay.accountId)?.name ||
+                                          'Bank Account'}
+                                        {pay.fundCategory &&
+                                        pay.fundCategory.trim().toLowerCase() !==
+                                          'general reserves / starting capital'
+                                          ? ` (${pay.fundCategory})`
+                                          : ''}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                                {hasInterestSplit && (
+                                  <div className="text-[10px] text-amber-600 dark:text-amber-400 font-mono tabular-nums mt-0.5">
+                                    Principal: {currencySymbol}{formatNumber(principalPortion)} &middot; Interest: {currencySymbol}{formatNumber(pay.interestAmount || 0)}
+                                  </div>
                                 )}
                               </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <div className="text-right">
+                                  <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400 block">
+                                    +{currencySymbol}{formatNumber(pay.amount)}
+                                  </span>
+                                  {hasInterestSplit && (
+                                    <span className="text-[9px] font-mono tabular-nums text-slate-400 block">
+                                      -{currencySymbol}{formatNumber(principalPortion)} bal
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteLoanPayment(loan.id, pay.id)}
+                                  className="p-1 text-slate-400 hover:text-rose-600 rounded transition-colors cursor-pointer"
+                                  title="Remove payment record"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
-                                +{currencySymbol}{formatNumber(pay.amount)}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => onDeleteLoanPayment(loan.id, pay.id)}
-                                className="p-1 text-slate-400 hover:text-rose-600 rounded transition-colors cursor-pointer"
-                                title="Remove payment record"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            </div>
-                          </div>
-                        ))
+                          );
+                        })
                       ) : (
                         <p className="text-[11px] text-slate-400 italic py-2 text-center">
                           No payments recorded yet. Mark the loan Paid in your Budget Sheet or click Record Payment.
@@ -1309,7 +1564,8 @@ export const LoansView: React.FC<LoansViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSubmitLoanForm} className="p-3.5 sm:p-5 space-y-2.5 sm:space-y-3.5 overflow-y-auto flex-1 text-xs">
+            <form onSubmit={handleSubmitLoanForm} className="flex flex-col flex-1 min-h-0 text-xs">
+              <div className="p-3.5 sm:p-5 space-y-2.5 sm:space-y-3.5 overflow-y-auto flex-1 min-h-0">
               {/* Direction Selector */}
               <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
                 <button
@@ -1433,10 +1689,12 @@ export const LoansView: React.FC<LoansViewProps> = ({
               <div className="p-3 sm:p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 space-y-2.5">
                 <div className="flex items-center justify-between gap-1">
                   <div className="text-[11px] sm:text-xs font-bold text-slate-900 dark:text-white truncate">
-                    Fixed Installment Schedule
+                    Installment &amp; Loan Value Schedule
                   </div>
                   <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-medium shrink-0">
-                    Contract = Inst × Terms
+                    {(parseFloat(formAnnualInterestRate) || 0) > 0
+                      ? 'Amortizing Principal + Interest'
+                      : 'Contract = Inst × Terms'}
                   </span>
                 </div>
 
@@ -1455,7 +1713,7 @@ export const LoansView: React.FC<LoansViewProps> = ({
                       required
                       value={formInstallmentAmount}
                       onChange={(e) => handleInstallmentOrTermsChange(e.target.value, formTotalInstallments)}
-                      placeholder="e.g. 2500"
+                      placeholder="e.g. 34337.31"
                       className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
@@ -1463,7 +1721,7 @@ export const LoansView: React.FC<LoansViewProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center justify-between h-4 mb-1">
                       <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
-                        Total Terms (Count) *
+                        Total Terms (Months) *
                       </label>
                     </div>
                     <input
@@ -1473,18 +1731,20 @@ export const LoansView: React.FC<LoansViewProps> = ({
                       required
                       value={formTotalInstallments}
                       onChange={(e) => handleInstallmentOrTermsChange(formInstallmentAmount, e.target.value)}
-                      placeholder="e.g. 24"
+                      placeholder="e.g. 276 (23 yrs × 12)"
                       className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
                 </div>
 
-                {/* Row 2: Total Contract & Principal */}
+                {/* Row 2: Unified Loan Value / Principal & Interest Rate (% p.a.) */}
                 <div className="grid grid-cols-2 gap-2 sm:gap-3">
                   <div className="min-w-0">
                     <div className="flex items-center justify-between h-4 mb-1">
                       <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
-                        Total Contract ({currencySymbol}) *
+                        {(parseFloat(formAnnualInterestRate) || 0) > 0
+                          ? `Loan Value / Principal (${currencySymbol}) *`
+                          : `Total Loan / Contract (${currencySymbol}) *`}
                       </label>
                     </div>
                     <input
@@ -1493,8 +1753,8 @@ export const LoansView: React.FC<LoansViewProps> = ({
                       min="0"
                       required
                       value={formTotalContract}
-                      onChange={(e) => setFormTotalContract(e.target.value)}
-                      placeholder="Auto-computed"
+                      onChange={(e) => handlePrincipalChange(e.target.value)}
+                      placeholder="e.g. 4778820"
                       className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
@@ -1502,23 +1762,84 @@ export const LoansView: React.FC<LoansViewProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center justify-between h-4 mb-1">
                       <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
-                        Principal (Optional)
+                        Interest (% p.a.) — Optional
                       </label>
                     </div>
                     <input
                       type="number"
                       step="any"
                       min="0"
-                      value={formPrincipal}
-                      onChange={(e) => setFormPrincipal(e.target.value)}
-                      placeholder="Cash received"
-                      className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      max="100"
+                      value={formAnnualInterestRate}
+                      onChange={(e) => handleAnnualInterestRateChange(e.target.value)}
+                      placeholder="e.g. 6.25 (or 0)"
+                      className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-amber-600 dark:text-amber-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
                 </div>
 
-                {/* Row 3: Payment Frequency & Due Date */}
-                <div className="grid grid-cols-2 gap-2 sm:gap-3">
+                {/* Row 3: MRI / Insurance (Optional), Payment Frequency & Due Date */}
+                <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between h-4 mb-1 gap-1">
+                      <label
+                        className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate"
+                        title="Optional Monthly MRI / Fire Insurance / Fee included in your installment. Leave blank or 0 for loans without MRI."
+                      >
+                        MRI / Ins ({currencySymbol})
+                      </label>
+                      {(() => {
+                        const rateNum = parseFloat(formAnnualInterestRate) || 0;
+                        const prinNum = parseFloat(formPrincipal) || parseFloat(formTotalContract) || 0;
+                        const termsNum = parseInt(formTotalInstallments, 10) || 0;
+                        const instNum = parseFloat(formInstallmentAmount) || 0;
+                        if (rateNum > 0 && prinNum > 0 && termsNum > 0 && instNum > 0) {
+                          const s = computeAmortizingLoanScheduleSummary(
+                            prinNum,
+                            rateNum,
+                            termsNum,
+                            0,
+                            formFrequency,
+                            formBiweeklyPeriod
+                          );
+                          const autoMri =
+                            instNum > s.baseAnnuityPI + 0.005
+                              ? roundCurrency(instNum - s.baseAnnuityPI)
+                              : 0;
+                          const currMri = roundCurrency(parseFloat(formPeriodicInsuranceFee) || 0);
+                          if (autoMri > 0 && Math.abs(currMri - autoMri) > 0.005) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFormPeriodicInsuranceFee(String(autoMri));
+                                  setIsMriManuallyEdited(true);
+                                }}
+                                className="text-[9px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer shrink-0"
+                                title={`Auto-fill inferred MRI/Insurance (${currencySymbol}${formatNumber(autoMri)})`}
+                              >
+                                Auto
+                              </button>
+                            );
+                          }
+                        }
+                        return null;
+                      })()}
+                    </div>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={formPeriodicInsuranceFee}
+                      onChange={(e) => {
+                        setIsMriManuallyEdited(true);
+                        setFormPeriodicInsuranceFee(e.target.value);
+                      }}
+                      placeholder="0 (No MRI)"
+                      className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
                   <div className="min-w-0">
                     <div className="flex items-center justify-between h-4 mb-1">
                       <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
@@ -1577,7 +1898,7 @@ export const LoansView: React.FC<LoansViewProps> = ({
                 <div className="text-[11px] sm:text-xs font-bold text-slate-900 dark:text-white">
                   Prior Progress (If Started Before Tracking)
                 </div>
-                <div className="grid grid-cols-2 gap-2 sm:gap-3">
+                <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
                   <div className="min-w-0">
                     <div className="flex items-center justify-between h-4 mb-1">
                       <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
@@ -1596,7 +1917,23 @@ export const LoansView: React.FC<LoansViewProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center justify-between h-4 mb-1">
                       <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
-                        Amount {formDirection === 'borrowed' ? 'Paid' : 'Collected'} ({currencySymbol})
+                        Outstanding Bal ({currencySymbol})
+                      </label>
+                    </div>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={formOutstandingBalance}
+                      onChange={(e) => handleOutstandingBalanceChange(e.target.value)}
+                      placeholder="e.g. 4623633.62"
+                      className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between h-4 mb-1">
+                      <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
+                        Prior {formDirection === 'borrowed' ? 'Paid' : 'Collected'} ({currencySymbol})
                       </label>
                     </div>
                     <input
@@ -1604,7 +1941,7 @@ export const LoansView: React.FC<LoansViewProps> = ({
                       step="any"
                       min="0"
                       value={formInitialAmountPaid}
-                      onChange={(e) => setFormInitialAmountPaid(e.target.value)}
+                      onChange={(e) => handleInitialAmountPaidChange(e.target.value)}
                       placeholder="0"
                       className="w-full min-w-0 h-8 sm:h-9 px-2.5 text-xs font-mono tabular-nums rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
@@ -1677,7 +2014,9 @@ export const LoansView: React.FC<LoansViewProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+              </div>
+
+              <div className="px-3.5 py-2.5 sm:px-5 sm:py-3 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-end gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => setIsLoanModalOpen(false)}
@@ -1700,8 +2039,8 @@ export const LoansView: React.FC<LoansViewProps> = ({
       {/* Record Payment / Collection Modal */}
       {paymentModalLoan && (
         <div className="fixed inset-0 m-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-2.5 sm:p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
-            <div className="px-3.5 py-2.5 sm:px-5 sm:py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh] sm:max-h-[88vh]">
+            <div className="px-3.5 py-2.5 sm:px-5 sm:py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
               <div className="min-w-0">
                 <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
                   {paymentModalLoan.direction === 'borrowed'
@@ -1721,12 +2060,13 @@ export const LoansView: React.FC<LoansViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSubmitPayment} className="p-3.5 sm:p-5 space-y-3 text-xs">
+            <form onSubmit={handleSubmitPayment} className="flex flex-col flex-1 min-h-0 text-xs">
+              <div className="p-3.5 sm:p-5 space-y-2.5 sm:space-y-3 overflow-y-auto flex-1 min-h-0">
               <div className="grid grid-cols-2 gap-2 sm:gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center justify-between h-4 mb-1">
                     <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">
-                      Amount ({currencySymbol}) *
+                      Total Payment ({currencySymbol}) *
                     </label>
                   </div>
                   <input
@@ -1756,6 +2096,90 @@ export const LoansView: React.FC<LoansViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Optional Interest Included in Payment (Amortization Split) */}
+              {(() => {
+                const modalMetrics = getLoanMetrics(paymentModalLoan);
+                const totalPayNum = Math.max(0, parseFloat(payAmount) || 0);
+                const rawIntNum = Math.max(0, parseFloat(payInterestAmount) || 0);
+                const clampedIntNum = roundCurrency(Math.min(totalPayNum, rawIntNum));
+                const principalAppliedNum = roundCurrency(Math.max(0, totalPayNum - clampedIntNum));
+                const remBefore = modalMetrics.remainingBalance;
+                const remAfter = Math.max(0, roundCurrency(remBefore - principalAppliedNum));
+                const autoBreakdown = computePeriodicLoanBreakdown({
+                  remainingBalance: remBefore,
+                  annualInterestRate: paymentModalLoan.annualInterestRate,
+                  periodicInsuranceFee: paymentModalLoan.periodicInsuranceFee,
+                  remainingTerms: modalMetrics.remainingTerms,
+                  installmentAmount: paymentModalLoan.installmentAmount || totalPayNum,
+                  frequency: paymentModalLoan.frequency,
+                  biweeklyPeriod: paymentModalLoan.biweeklyPeriod,
+                });
+
+                return (
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 block">
+                          Interest &amp; Insurance Included ({currencySymbol}) — Optional
+                        </label>
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400 block leading-tight">
+                          Deducted from Bank/Fund, but excluded from Loan Balance reduction
+                        </span>
+                      </div>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        max={totalPayNum > 0 ? totalPayNum : undefined}
+                        placeholder="0.00"
+                        value={payInterestAmount}
+                        onChange={(e) => setPayInterestAmount(e.target.value)}
+                        className="w-28 sm:w-32 shrink-0 h-8 px-2.5 text-xs font-mono tabular-nums font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-right"
+                      />
+                    </div>
+                    {totalPayNum > 0 && (
+                      <div className="pt-1.5 border-t border-slate-200/70 dark:border-slate-700/70 space-y-1 text-[11px]">
+                        {autoBreakdown.insuranceAndFees > 0 && (
+                          <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                            <span className="font-sans">
+                              Auto Split ({paymentModalLoan.annualInterestRate}% p.a. + MRI/FII):
+                            </span>
+                            <span>
+                              Int {currencySymbol}{formatNumber(autoBreakdown.interestOnly)} + Ins{' '}
+                              {currencySymbol}{formatNumber(autoBreakdown.insuranceAndFees)}
+                            </span>
+                          </div>
+                        )}
+                        {clampedIntNum > 0 && (
+                          <div className="flex items-center justify-between text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                            <span className="font-sans text-slate-500 dark:text-slate-400">
+                              Amortization Split:
+                            </span>
+                            <span>
+                              Principal <strong>{currencySymbol}{formatNumber(principalAppliedNum)}</strong> + Non-Principal{' '}
+                              <strong className="text-amber-600 dark:text-amber-400">
+                                {currencySymbol}{formatNumber(clampedIntNum)}
+                              </strong>
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                          <span className="font-sans text-slate-500 dark:text-slate-400">
+                            Loan Remaining Balance:
+                          </span>
+                          <span>
+                            {currencySymbol}{formatNumber(remBefore)} &rarr;{' '}
+                            <strong className="text-indigo-600 dark:text-indigo-400">
+                              {currencySymbol}{formatNumber(remAfter)}
+                            </strong>
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div>
                 <div className="flex items-center justify-between h-4 mb-1">
@@ -2010,7 +2434,9 @@ export const LoansView: React.FC<LoansViewProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+              </div>
+
+              <div className="px-3.5 py-2.5 sm:px-5 sm:py-3 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-end gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => setPaymentModalLoan(null)}

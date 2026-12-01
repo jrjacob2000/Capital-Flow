@@ -55,6 +55,8 @@ import {
   shouldTemplateDisplayInBudget,
   sortLedgerTransactionsForAggregation,
   applyFundSliceOutflow,
+  getLoanPaymentPrincipalPortion,
+  computePeriodicLoanBreakdown,
   roundCurrency,
   FundAccountSliceEntry,
 } from '../utils/budgetCalculations';
@@ -1597,8 +1599,11 @@ export class FinanceStorageService {
     }
 
     const recalculateLoanStatus = (ln: LoanRecord) => {
-      const paidViaPayments = (ln.payments || []).reduce((sum, p) => sum + (p.amount || 0), 0);
-      const totalPaid = (ln.initialPaidAmount || 0) + paidViaPayments;
+      const paidViaPayments = (ln.payments || []).reduce(
+        (sum, p) => roundCurrency(sum + getLoanPaymentPrincipalPortion(p)),
+        0
+      );
+      const totalPaid = roundCurrency((ln.initialPaidAmount || 0) + paidViaPayments);
       ln.status = ln.totalContractAmount > 0 && totalPaid + 0.005 >= ln.totalContractAmount ? 'completed' : 'active';
       ln.updatedAt = new Date().toISOString();
     };
@@ -1656,6 +1661,41 @@ export class FinanceStorageService {
       }
       const existingPaymentIdx = activeLoan.payments.findIndex((p) => p.budgetEntryId === entry.id);
       const prevPayment = existingPaymentIdx >= 0 ? activeLoan.payments[existingPaymentIdx] : undefined;
+      let resolvedInterest: number | undefined;
+      if (prevPayment?.interestAmount && prevPayment.interestAmount > 0 && effectiveAmount > 0) {
+        resolvedInterest = roundCurrency(Math.min(effectiveAmount, prevPayment.interestAmount));
+      } else if (
+        effectiveAmount > 0 &&
+        ((activeLoan.annualInterestRate && activeLoan.annualInterestRate > 0) ||
+          (activeLoan.periodicInsuranceFee && activeLoan.periodicInsuranceFee > 0))
+      ) {
+        const otherPayments = activeLoan.payments.filter((_, idx) => idx !== existingPaymentIdx);
+        const otherPrincipalPaid = otherPayments.reduce(
+          (sum, p) => roundCurrency(sum + getLoanPaymentPrincipalPortion(p)),
+          0
+        );
+        const totalPrincipalPaidBefore = roundCurrency(
+          (activeLoan.initialPaidAmount || 0) + otherPrincipalPaid
+        );
+        const remBalanceBefore = Math.max(
+          0,
+          roundCurrency((activeLoan.totalContractAmount || 0) - totalPrincipalPaidBefore)
+        );
+        const termsPaidBefore = (activeLoan.initialInstallmentsPaid || 0) + otherPayments.length;
+        const remTermsBefore = Math.max(1, (activeLoan.totalInstallments || 1) - termsPaidBefore);
+        const breakdown = computePeriodicLoanBreakdown({
+          remainingBalance: remBalanceBefore,
+          annualInterestRate: activeLoan.annualInterestRate,
+          periodicInsuranceFee: activeLoan.periodicInsuranceFee,
+          remainingTerms: remTermsBefore,
+          installmentAmount: activeLoan.installmentAmount || effectiveAmount,
+          frequency: activeLoan.frequency,
+          biweeklyPeriod: activeLoan.biweeklyPeriod,
+        });
+        if (breakdown.totalNonPrincipal > 0) {
+          resolvedInterest = roundCurrency(Math.min(effectiveAmount, breakdown.totalNonPrincipal));
+        }
+      }
       const paymentPayload: LoanPayment = {
         id: prevPayment ? prevPayment.id : `lpay-${entry.id}`,
         loanId: activeLoan.id,
@@ -1663,6 +1703,12 @@ export class FinanceStorageService {
         year: entry.year,
         period: entry.period,
         amount: effectiveAmount,
+        ...(resolvedInterest && resolvedInterest > 0
+          ? {
+              interestAmount: resolvedInterest,
+              principalAmount: roundCurrency(Math.max(0, effectiveAmount - resolvedInterest)),
+            }
+          : {}),
         source: 'budget_sync',
         budgetEntryId: entry.id,
         accountId: prevPayment?.accountId,
@@ -1914,15 +1960,35 @@ export class FinanceStorageService {
     // If this transaction is linked to a loan payment (e.g. receivable collection deposit or borrowed payment deduction), keep accountId/amount/date/category in sync
     if (Array.isArray(currentLedger.loans)) {
       currentLedger.loans.forEach((ln) => {
+        let loanModified = false;
         (ln.payments || []).forEach((p) => {
           if (p.ledgerTransactionId === txId) {
             p.accountId = newTx.accountId;
             p.accountName = newTx.accountName;
             p.fundCategory = newTx.category;
             p.amount = newTx.amount;
+            if (p.interestAmount && p.interestAmount > 0) {
+              p.interestAmount = roundCurrency(Math.min(newTx.amount, p.interestAmount));
+              p.principalAmount = roundCurrency(Math.max(0, newTx.amount - p.interestAmount));
+            }
             p.date = newTx.date;
+            loanModified = true;
           }
         });
+        if (loanModified) {
+          const totalPaid = roundCurrency(
+            (ln.initialPaidAmount || 0) +
+              (ln.payments || []).reduce(
+                (s, p) => roundCurrency(s + getLoanPaymentPrincipalPortion(p)),
+                0
+              )
+          );
+          ln.status =
+            ln.totalContractAmount > 0 && totalPaid + 0.005 >= ln.totalContractAmount
+              ? 'completed'
+              : 'active';
+          ln.updatedAt = new Date().toISOString();
+        }
       });
     }
 
@@ -3168,6 +3234,7 @@ export class FinanceStorageService {
     loanId: string,
     paymentData: {
       amount: number;
+      interestAmount?: number;
       date: string;
       note: string;
       recordInBudget?: boolean;
@@ -3319,6 +3386,11 @@ export class FinanceStorageService {
       }
     }
 
+    const safeInterest = roundCurrency(
+      Math.max(0, Math.min(paymentData.amount, Number(paymentData.interestAmount) || 0))
+    );
+    const principalPortion = roundCurrency(Math.max(0, paymentData.amount - safeInterest));
+
     let linkedLedgerTxId: string | undefined;
     let resolvedAccountId: string | undefined;
     let resolvedAccountName: string | undefined;
@@ -3336,6 +3408,10 @@ export class FinanceStorageService {
           0,
           Math.round((targetAcc.balance - paymentData.amount) * 100) / 100
         );
+        const interestBreakdownSuffix =
+          safeInterest > 0
+            ? ` [Principal: ${principalPortion}, Interest: ${safeInterest}]`
+            : '';
         currentLedger.transactions.push({
           id: linkedLedgerTxId,
           date: paymentData.date,
@@ -3346,7 +3422,7 @@ export class FinanceStorageService {
           accountName: targetAcc.name,
           source: 'withdrawal',
           category: resolvedFundCategory,
-          note: `Loan Payment: ${loan.name}${paymentData.note ? ` (${paymentData.note})` : ''}`,
+          note: `Loan Payment: ${loan.name}${paymentData.note ? ` (${paymentData.note})` : ''}${interestBreakdownSuffix}`,
         });
       }
     } else if (paymentData.depositToAccountId) {
@@ -3379,6 +3455,12 @@ export class FinanceStorageService {
       year: parsedYear,
       period: resolvedPeriod,
       amount: paymentData.amount,
+      ...(safeInterest > 0
+        ? {
+            interestAmount: safeInterest,
+            principalAmount: principalPortion,
+          }
+        : {}),
       source: linkedBudgetEntryId ? 'budget_sync' : 'manual_payment',
       budgetEntryId: linkedBudgetEntryId,
       accountId: resolvedAccountId,
@@ -3389,8 +3471,10 @@ export class FinanceStorageService {
     };
 
     loan.payments.push(newPayment);
-    const totalPaid =
-      (loan.initialPaidAmount || 0) + loan.payments.reduce((s, p) => s + (p.amount || 0), 0);
+    const totalPaid = roundCurrency(
+      (loan.initialPaidAmount || 0) +
+        loan.payments.reduce((s, p) => roundCurrency(s + getLoanPaymentPrincipalPortion(p)), 0)
+    );
     loan.status =
       loan.totalContractAmount > 0 && totalPaid + 0.005 >= loan.totalContractAmount
         ? 'completed'
@@ -3482,8 +3566,10 @@ export class FinanceStorageService {
     }
 
     loan.payments = loan.payments.filter((p) => p.id !== paymentId);
-    const totalPaid =
-      (loan.initialPaidAmount || 0) + loan.payments.reduce((s, p) => s + (p.amount || 0), 0);
+    const totalPaid = roundCurrency(
+      (loan.initialPaidAmount || 0) +
+        loan.payments.reduce((s, p) => roundCurrency(s + getLoanPaymentPrincipalPortion(p)), 0)
+    );
     loan.status =
       loan.totalContractAmount > 0 && totalPaid + 0.005 >= loan.totalContractAmount
         ? 'completed'
@@ -3528,7 +3614,9 @@ export class FinanceStorageService {
     const file = await findDriveFile(accessToken, fileName);
     if (!file) return null;
 
-    const rawData = await downloadJsonFile<YearBudgetData>(accessToken, file.id);
+    const rawData = FinanceStorageService.sanitizeImportedJson<YearBudgetData>(
+      await downloadJsonFile<YearBudgetData>(accessToken, file.id)
+    );
     const { budget: data } = FinanceStorageService.normalizeBudgetTemplates(rawData);
     return { budget: data, file };
   }
@@ -3579,7 +3667,9 @@ export class FinanceStorageService {
     const file = await findDriveFile(accessToken, SAVINGS_LEDGER_FILE_NAME);
     if (!file) return null;
 
-    const data = await downloadJsonFile<SavingsLedgerData>(accessToken, file.id);
+    const data = FinanceStorageService.sanitizeImportedJson<SavingsLedgerData>(
+      await downloadJsonFile<SavingsLedgerData>(accessToken, file.id)
+    );
     return { ledger: data, file };
   }
 
@@ -3624,7 +3714,9 @@ export class FinanceStorageService {
     const file = await findDriveFile(accessToken, BUDGET_TEMPLATE_FILE_NAME);
     if (!file) return null;
 
-    const raw = await downloadJsonFile<BudgetTemplateData>(accessToken, file.id);
+    const raw = FinanceStorageService.sanitizeImportedJson<BudgetTemplateData>(
+      await downloadJsonFile<BudgetTemplateData>(accessToken, file.id)
+    );
     const cleanedTemplates = stripDefaultStarterTemplates(raw.itemTemplates);
     const normalized: BudgetTemplateData = {
       version: raw.version || APP_VERSION,
