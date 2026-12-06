@@ -42,6 +42,7 @@ import {
   sortLedgerTransactionsForAggregation,
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
+  validateSourceFromBalance,
 } from './budgetCalculations';
 import {
   isTemplateValidForPeriod,
@@ -4074,6 +4075,156 @@ describe('31. Comprehensive All-Feature Health & Integration Probe Suite', () =>
     assert.equal(res.ledger.accounts.find((a) => a.id === 'probe-acc-checking')!.balance, 40000);
     assert.equal(computeLoanMetrics(res.loan!, []).remainingBalance, 91000);
   });
+
+  it('Probe 9: Goal Fund Physical Bank Account Transfer (Move Bank), Source "From Balance" Validation & Uncategorized Transfer Memo Isolation', () => {
+    const { budget } = FinanceStorageService.startFreshBlankWorkspace(2026);
+    const ledger = FinanceStorageService.loadLocalSavingsLedger();
+    ledger.accounts = [
+      { id: 'probe-bpi-sav', name: 'BPI Savings', type: 'Traditional Bank', balance: 12000, color: '#dc2626' },
+      { id: 'probe-bpi-chk', name: 'BPI Check Account', type: 'Checking', balance: 4000, color: '#2563eb' },
+    ];
+    ledger.transactions = [
+      {
+        id: 'probe-tx-ef-sav',
+        date: '2026-01-05',
+        year: 2026,
+        period: 'Jan',
+        amount: 8000,
+        accountId: 'probe-bpi-sav',
+        accountName: 'BPI Savings',
+        source: 'manual_deposit',
+        category: 'Emergency Fund',
+        note: 'Emergency Fund in BPI Savings',
+      },
+      {
+        id: 'probe-tx-unalloc-sav',
+        date: '2026-01-05',
+        year: 2026,
+        period: 'Jan',
+        amount: 4000,
+        accountId: 'probe-bpi-sav',
+        accountName: 'BPI Savings',
+        source: 'manual_deposit',
+        note: 'Unallocated BPI Savings cash',
+      },
+      {
+        id: 'probe-tx-ef-chk',
+        date: '2026-01-05',
+        year: 2026,
+        period: 'Jan',
+        amount: 4000,
+        accountId: 'probe-bpi-chk',
+        accountName: 'BPI Check Account',
+        source: 'manual_deposit',
+        category: 'Emergency Fund',
+        note: 'Emergency Fund in BPI Check Account',
+      },
+    ];
+    FinanceStorageService.saveLocalSavingsLedger(ledger);
+
+    // 1. Validate source "from balance" before transfer: Emergency Fund has ₱8,000 in BPI Savings and ₱4,000 Unallocated in BPI Savings
+    const mockCategoryFunds = [
+      {
+        id: 'fund-ef',
+        name: 'Emergency Fund',
+        currentBalance: 12000,
+        accounts: [
+          { accountId: 'probe-bpi-sav', amount: 8000 },
+          { accountId: 'probe-bpi-chk', amount: 4000 },
+        ],
+      },
+    ];
+    const mockUnallocated = {
+      id: 'fund-general-unallocated',
+      name: 'General Reserves (Unallocated)',
+      currentBalance: 4000,
+      accounts: [{ accountId: 'probe-bpi-sav', amount: 4000 }],
+    };
+    const bpiSavAcc = { id: 'probe-bpi-sav', balance: 12000 };
+
+    // Transferring ₱3,000 of Emergency Fund from BPI Savings is within the ₱8,000 slice
+    const check3k = validateSourceFromBalance(
+      3000,
+      bpiSavAcc,
+      'Emergency Fund',
+      mockCategoryFunds,
+      mockUnallocated
+    );
+    assert.equal(check3k.isValidAmount, true);
+    assert.equal(check3k.maxAvailable, 8000);
+
+    // Attempting to transfer ₱9,000 of Emergency Fund from BPI Savings fails (exceeds ₱8,000 fund slice in BPI Savings even though BPI Savings has ₱12,000 total)
+    const check9k = validateSourceFromBalance(
+      9000,
+      bpiSavAcc,
+      'Emergency Fund',
+      mockCategoryFunds,
+      mockUnallocated
+    );
+    assert.equal(check9k.isValidAmount, false);
+    assert.equal(check9k.exceedsFundInAccount, true);
+    assert.equal(check9k.exceedsAccountBalance, false);
+
+    // 2. Execute physical bank transfer of ₱3,000 Emergency Fund from BPI Savings -> BPI Check Account
+    const { ledger: afterTransfer, newTx: transferTx } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-02-01',
+      year: 2026,
+      period: 'Feb',
+      amount: 3000,
+      accountId: 'probe-bpi-sav',
+      accountName: 'BPI Savings',
+      toAccountId: 'probe-bpi-chk',
+      toAccountName: 'BPI Check Account',
+      source: 'transfer',
+      category: 'Emergency Fund',
+      note: 'Move 3k Emergency Fund to BPI Check Account',
+    });
+    assert.equal(afterTransfer.accounts.find((a) => a.id === 'probe-bpi-sav')!.balance, 9000);
+    assert.equal(afterTransfer.accounts.find((a) => a.id === 'probe-bpi-chk')!.balance, 7000);
+
+    // Verify slice reallocation: Emergency Fund total remains ₱12,000 (₱5,000 in BPI Savings + ₱7,000 in BPI Check Account)
+    const sliceTrack = new Map([
+      ['probe-bpi-sav', { accountId: 'probe-bpi-sav', accountName: 'BPI Savings', amount: 8000 }],
+      ['probe-bpi-chk', { accountId: 'probe-bpi-chk', accountName: 'BPI Check Account', amount: 4000 }],
+    ]);
+    const deductions = applyFundSliceOutflow(sliceTrack, 'probe-bpi-sav', 'BPI Savings', 3000);
+    const targetSlice = sliceTrack.get('probe-bpi-chk')!;
+    targetSlice.amount += 3000;
+    sliceTrack.set('probe-bpi-chk', targetSlice);
+    assert.equal(deductions.length, 1);
+    assert.equal(deductions[0].accountId, 'probe-bpi-sav');
+    assert.equal(deductions[0].amount, 3000);
+    assert.equal(sliceTrack.get('probe-bpi-sav')!.amount, 5000);
+    assert.equal(sliceTrack.get('probe-bpi-chk')!.amount, 7000);
+    assert.equal(sliceTrack.get('probe-bpi-sav')!.amount + sliceTrack.get('probe-bpi-chk')!.amount, 12000);
+
+    // 3. Verify uncategorized transfer memo isolation on fund rename and delete
+    const { newTx: unallocTransfer } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-02-02',
+      year: 2026,
+      period: 'Feb',
+      amount: 500,
+      accountId: 'probe-bpi-sav',
+      accountName: 'BPI Savings',
+      toAccountId: 'probe-bpi-chk',
+      toAccountName: 'BPI Check Account',
+      source: 'transfer',
+      note: 'Routine cash move (not Emergency Fund)',
+    });
+    const renamed = FinanceStorageService.renameOrMergeSinkingFund(
+      budget,
+      'Emergency Fund',
+      'Family Safety Net'
+    );
+    assert.equal(
+      renamed.ledger.transactions.find((t) => t.id === transferTx.id)!.category,
+      'Family Safety Net'
+    );
+    assert.equal(
+      renamed.ledger.transactions.find((t) => t.id === unallocTransfer.id)!.category,
+      undefined
+    );
+  });
 });
 
 describe('32. Goal Fund Deletion, Synced Entry Deletion & Canonical Fund Resolution', () => {
@@ -6906,6 +7057,279 @@ describe('48. Universal Loan Types, Repricing, Extra Principal Payments, Budget 
     assert.throws(() => sanitizeDriveId('../files/123'), /Invalid Google Drive resource ID/);
     assert.throws(() => sanitizeDriveId('id?alt=media&fields=*'), /Invalid Google Drive resource ID/);
     assert.equal(sanitizeDriveId('19xYz_AbCdEf-0123456789'), '19xYz_AbCdEf-0123456789');
+  });
+
+  it('transfers only the physical bank account location of a Goal Fund slice (e.g. ₱3,000 from BPI Savings to BPI Checking) while keeping the Goal Fund total unchanged', () => {
+    const ledger = FinanceStorageService.loadLocalSavingsLedger();
+    ledger.accounts = [
+      { id: 'acc-bpi-sav', name: 'BPI Savings', type: 'Traditional Bank', balance: 10000, color: '#dc2626' },
+      { id: 'acc-bpi-chk', name: 'BPI Checking Account', type: 'Checking', balance: 5000, color: '#2563eb' },
+    ];
+    ledger.transactions = [
+      {
+        id: 'tx-seed-bpi-sav',
+        date: '2026-01-01',
+        year: 2026,
+        period: 'Jan',
+        amount: 10000,
+        accountId: 'acc-bpi-sav',
+        accountName: 'BPI Savings',
+        source: 'manual_deposit',
+        category: 'Emergency Fund',
+        note: 'Initial Emergency Fund in BPI Savings',
+      },
+      {
+        id: 'tx-seed-bpi-chk',
+        date: '2026-01-01',
+        year: 2026,
+        period: 'Jan',
+        amount: 5000,
+        accountId: 'acc-bpi-chk',
+        accountName: 'BPI Checking Account',
+        source: 'manual_deposit',
+        category: 'General Reserves / Starting Capital',
+        note: 'Initial Checking Reserve',
+      },
+    ];
+    FinanceStorageService.saveLocalSavingsLedger(ledger);
+
+    // Transfer ₱3,000 of Emergency Fund from BPI Savings to BPI Checking Account
+    const { ledger: updatedLedger, newTx: savedTx } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-12-06',
+      year: 2026,
+      period: 'Dec',
+      amount: 3000,
+      accountId: 'acc-bpi-sav',
+      accountName: 'BPI Savings',
+      toAccountId: 'acc-bpi-chk',
+      toAccountName: 'BPI Checking Account',
+      source: 'transfer',
+      category: 'Emergency Fund',
+      note: 'Transfer Emergency Fund from BPI Savings to BPI Checking Account',
+    });
+
+    const bpiSav = updatedLedger.accounts.find((a) => a.id === 'acc-bpi-sav')!;
+    const bpiChk = updatedLedger.accounts.find((a) => a.id === 'acc-bpi-chk')!;
+    assert.equal(bpiSav.balance, 7000);
+    assert.equal(bpiChk.balance, 8000);
+
+    assert.equal(savedTx.category, 'Emergency Fund');
+    assert.equal(savedTx.accountId, 'acc-bpi-sav');
+    assert.equal(savedTx.toAccountId, 'acc-bpi-chk');
+    assert.equal(savedTx.amount, 3000);
+
+    // Validate "from balance" guard: BPI Savings has ₱10,000 total, where Emergency Fund holds ₱3,000 and Vacation Fund holds ₱7,000
+    const mockCategoryFunds = [
+      {
+        id: 'fund-ef',
+        name: 'Emergency Fund',
+        currentBalance: 3000,
+        accounts: [{ accountId: 'acc-bpi-sav', amount: 3000 }],
+      },
+      {
+        id: 'fund-vac',
+        name: 'Vacation Fund',
+        currentBalance: 7000,
+        accounts: [{ accountId: 'acc-bpi-sav', amount: 7000 }],
+      },
+    ];
+    const mockUnallocated = {
+      id: 'fund-general-unallocated',
+      name: 'General Reserves (Unallocated)',
+      currentBalance: 0,
+      accounts: [],
+    };
+    const bpiSavBefore = { id: 'acc-bpi-sav', balance: 10000 };
+
+    // Exact ₱3,000 from Emergency Fund in BPI Savings is valid
+    const valid3k = validateSourceFromBalance(
+      3000,
+      bpiSavBefore,
+      'Emergency Fund',
+      mockCategoryFunds,
+      mockUnallocated
+    );
+    assert.equal(valid3k.isValidAmount, true);
+    assert.equal(valid3k.maxAvailable, 3000);
+    assert.equal(valid3k.exceedsFundInAccount, false);
+    assert.equal(valid3k.exceedsAccountBalance, false);
+
+    // Attempting ₱3,500 from Emergency Fund in BPI Savings is rejected because Emergency Fund only holds ₱3,000 in BPI Savings
+    const invalid3500 = validateSourceFromBalance(
+      3500,
+      bpiSavBefore,
+      'Emergency Fund',
+      mockCategoryFunds,
+      mockUnallocated
+    );
+    assert.equal(invalid3500.isValidAmount, false);
+    assert.equal(invalid3500.exceedsFundInAccount, true);
+    assert.equal(invalid3500.exceedsAccountBalance, false);
+
+    // Attempting ₱12,000 exceeds both fund slice and physical account balance
+    const invalid12k = validateSourceFromBalance(
+      12000,
+      bpiSavBefore,
+      'Vacation Fund',
+      mockCategoryFunds,
+      mockUnallocated
+    );
+    assert.equal(invalid12k.isValidAmount, false);
+    assert.equal(invalid12k.exceedsFundInAccount, true);
+    assert.equal(invalid12k.exceedsAccountBalance, true);
+
+    // Uncategorized transfer with custom memo mentioning 'Emergency Fund' must NOT be reassigned when renaming 'Emergency Fund'
+    const { newTx: unallocatedTransferTx } = FinanceStorageService.addLedgerTransaction({
+      date: '2026-12-06',
+      year: 2026,
+      period: 'Dec',
+      amount: 1000,
+      accountId: 'acc-bpi-sav',
+      accountName: 'BPI Savings',
+      toAccountId: 'acc-bpi-chk',
+      toAccountName: 'BPI Checking Account',
+      source: 'transfer',
+      note: 'General reserve transfer (not Emergency Fund)',
+    });
+    const budget2026 = FinanceStorageService.loadLocalBudget(2026);
+    const renameRes = FinanceStorageService.renameOrMergeSinkingFund(
+      budget2026,
+      'Emergency Fund',
+      'Core Safety Net'
+    );
+    const categorizedTransferAfterRename = renameRes.ledger.transactions.find((t) => t.id === savedTx.id)!;
+    const unallocatedTransferAfterRename = renameRes.ledger.transactions.find(
+      (t) => t.id === unallocatedTransferTx.id
+    )!;
+    assert.equal(categorizedTransferAfterRename.category, 'Core Safety Net');
+    assert.equal(unallocatedTransferAfterRename.category, undefined);
+  });
+});
+
+describe('49. Source "From Balance" Validation & Physical Bank Transfer Edge Cases', () => {
+  beforeEach(() => {
+    memoryStorage.clear();
+    FinanceStorageService.setCloudSessionActive(false);
+  });
+
+  it('validates General Reserves (Unallocated), missing accounts, zero amounts, and cross-account fund slices in validateSourceFromBalance', () => {
+    const categoryFunds = [
+      {
+        id: 'fund-1',
+        name: 'Emergency Fund',
+        currentBalance: 15000,
+        accounts: [
+          { accountId: 'acc-1', amount: 3000 },
+          { accountId: 'acc-2', amount: 12000 },
+        ],
+      },
+    ];
+    const unallocatedFund = {
+      id: 'fund-general-unallocated',
+      name: 'General Reserves (Unallocated)',
+      currentBalance: 5000,
+      accounts: [
+        { accountId: 'acc-1', amount: 2000 },
+        { accountId: 'acc-2', amount: 3000 },
+      ],
+    };
+    const acc1 = { id: 'acc-1', balance: 5000 };
+
+    // 1. General Reserves / Starting Capital in acc-1 has ₱2,000 available
+    const validUnalloc = validateSourceFromBalance(
+      1500,
+      acc1,
+      'General Reserves / Starting Capital',
+      categoryFunds,
+      unallocatedFund
+    );
+    assert.equal(validUnalloc.isValidAmount, true);
+    assert.equal(validUnalloc.fundInAccountBalance, 2000);
+    assert.equal(validUnalloc.fundTotalBalance, 5000);
+    assert.equal(validUnalloc.maxAvailable, 2000);
+
+    // 2. Exceeding General Reserves in acc-1 (attempting ₱2,500 when only ₱2,000 is unallocated in acc-1)
+    const exceedUnalloc = validateSourceFromBalance(
+      2500,
+      acc1,
+      '',
+      categoryFunds,
+      unallocatedFund
+    );
+    assert.equal(exceedUnalloc.isValidAmount, false);
+    assert.equal(exceedUnalloc.exceedsFundInAccount, true);
+    assert.equal(exceedUnalloc.exceedsAccountBalance, false);
+
+    // 3. Zero or negative amount is invalid without triggering exceeds flags
+    const zeroCheck = validateSourceFromBalance(
+      0,
+      acc1,
+      'Emergency Fund',
+      categoryFunds,
+      unallocatedFund
+    );
+    assert.equal(zeroCheck.isValidAmount, false);
+    assert.equal(zeroCheck.exceedsFundInAccount, false);
+    assert.equal(zeroCheck.exceedsAccountBalance, false);
+
+    // 4. Undefined source account is safely rejected
+    const nullAccCheck = validateSourceFromBalance(
+      500,
+      undefined,
+      'Emergency Fund',
+      categoryFunds,
+      unallocatedFund
+    );
+    assert.equal(nullAccCheck.isValidAmount, false);
+    assert.equal(nullAccCheck.maxAvailable, 0);
+  });
+
+  it('preserves custom memo on categorized transfers when deleting a Goal Fund while ignoring uncategorized transfers whose memo mentions the deleted fund', () => {
+    const { budget } = FinanceStorageService.startFreshBlankWorkspace(2026);
+    const ledger = FinanceStorageService.loadLocalSavingsLedger();
+    ledger.accounts = [
+      { id: 'acc-a', name: 'BPI Savings', type: 'Traditional Bank', balance: 10000, color: '#dc2626' },
+      { id: 'acc-b', name: 'BPI Checking', type: 'Checking', balance: 5000, color: '#2563eb' },
+    ];
+    ledger.transactions = [
+      {
+        id: 'tx-cat-transfer',
+        date: '2026-03-01',
+        year: 2026,
+        period: 'Mar',
+        amount: 2000,
+        accountId: 'acc-a',
+        accountName: 'BPI Savings',
+        toAccountId: 'acc-b',
+        toAccountName: 'BPI Checking',
+        source: 'transfer',
+        category: 'Travel Fund',
+        note: 'Move Travel Fund to checking for visa fee',
+      },
+      {
+        id: 'tx-unalloc-transfer',
+        date: '2026-03-02',
+        year: 2026,
+        period: 'Mar',
+        amount: 1000,
+        accountId: 'acc-a',
+        accountName: 'BPI Savings',
+        toAccountId: 'acc-b',
+        toAccountName: 'BPI Checking',
+        source: 'transfer',
+        note: 'Rebalance cash after Travel Fund check',
+      },
+    ];
+    FinanceStorageService.saveLocalSavingsLedger(ledger);
+
+    const delRes = FinanceStorageService.deleteSinkingFund(budget, 'Travel Fund');
+    const catTxAfter = delRes.ledger.transactions.find((t) => t.id === 'tx-cat-transfer')!;
+    const unallocTxAfter = delRes.ledger.transactions.find((t) => t.id === 'tx-unalloc-transfer')!;
+
+    assert.equal(catTxAfter.category, 'General Reserves / Starting Capital');
+    assert.equal(catTxAfter.note, 'Move Travel Fund to checking for visa fee');
+    assert.equal(unallocTxAfter.category, undefined);
+    assert.equal(unallocTxAfter.note, 'Rebalance cash after Travel Fund check');
   });
 });
 

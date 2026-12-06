@@ -2374,7 +2374,7 @@ export class FinanceStorageService {
             matchesOldFund(catTrim, hasLegacySyncPrefix ? cleanNoteBase : undefined)) ||
           (!catTrim &&
             cleanNoteBase &&
-            (tx.source !== 'manual_deposit' || hasLegacyDepositPrefix) &&
+            ((tx.source !== 'manual_deposit' && tx.source !== 'transfer') || hasLegacyDepositPrefix) &&
             matchesOldFund(cleanNoteBase));
         const toCatMatches =
           toCatTrim.toLowerCase() === oldLower || (toCatTrim && matchesOldFund(toCatTrim));
@@ -2560,7 +2560,7 @@ export class FinanceStorageService {
             matchesTargetFund(catTrim, hasLegacySyncPrefix ? cleanNoteBase : undefined)) ||
           (!catTrim &&
             cleanNoteBase &&
-            (tx.source !== 'manual_deposit' || hasLegacyDepositPrefix) &&
+            ((tx.source !== 'manual_deposit' && tx.source !== 'transfer') || hasLegacyDepositPrefix) &&
             matchesTargetFund(cleanNoteBase));
         const toCatMatches =
           toCatTrim.toLowerCase() === targetLower || (toCatTrim && matchesTargetFund(toCatTrim));

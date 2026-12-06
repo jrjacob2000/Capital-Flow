@@ -18,6 +18,7 @@ import {
   Wallet,
   Scale,
   FileSpreadsheet,
+  AlertCircle,
 } from 'lucide-react';
 import {
   LoanRecord,
@@ -957,6 +958,24 @@ export const LoansView: React.FC<LoansViewProps> = ({
     if (!paymentModalLoan) return;
     const amt = parseFloat(payAmount);
     if (isNaN(amt) || amt <= 0) return;
+
+    if (paymentModalLoan.direction === 'borrowed' && payDeductAccountId) {
+      const selAcc = ledger.accounts.find((a) => a.id === payDeductAccountId);
+      if (!selAcc) return;
+      const isGeneral =
+        payDeductFundCategory.trim().toLowerCase() === 'general reserves / starting capital';
+      const selectedNamedFund = isGeneral
+        ? undefined
+        : goalFundsBreakdown.namedFunds.find((nf) => nf.name === payDeductFundCategory);
+      const unallocInBank = goalFundsBreakdown.unallocatedByAccount.get(payDeductAccountId) || 0;
+      const fundInBankBefore = isGeneral
+        ? unallocInBank
+        : selectedNamedFund?.accountBalances.get(payDeductAccountId) ?? 0;
+      const maxDeductible = roundCurrency(Math.min(selAcc.balance, fundInBankBefore));
+      if (amt > maxDeductible + 0.005 || maxDeductible <= 0) {
+        return;
+      }
+    }
 
     const rawInterest = parseFloat(payInterestAmount);
     const interestAmt =
@@ -2261,11 +2280,8 @@ export const LoansView: React.FC<LoansViewProps> = ({
 
                     const unallocInBank =
                       goalFundsBreakdown.unallocatedByAccount.get(payDeductAccountId) || 0;
-                    const totalUnalloc = goalFundsBreakdown.totalUnallocated;
-
-                    const otherFunds = goalFundsBreakdown.namedFunds.filter(
-                      (nf) => !fundsInSelectedBank.some((inB) => inB.name === nf.name)
-                    );
+                    const hasFundsInSelectedBank =
+                      fundsInSelectedBank.length > 0 || unallocInBank > 0.005;
 
                     const pAmt = parseFloat(payAmount) || 0;
                     const isGeneral =
@@ -2275,15 +2291,13 @@ export const LoansView: React.FC<LoansViewProps> = ({
                       ? undefined
                       : goalFundsBreakdown.namedFunds.find((nf) => nf.name === payDeductFundCategory);
                     const fundBalBefore = isGeneral
-                      ? unallocInBank > 0
-                        ? unallocInBank
-                        : totalUnalloc
-                      : selectedNamedFund?.accountBalances.get(payDeductAccountId) ??
-                        selectedNamedFund?.currentBalance ??
-                        0;
+                      ? unallocInBank
+                      : selectedNamedFund?.accountBalances.get(payDeductAccountId) ?? 0;
                     const fundBalAfter = Math.max(0, Math.round((fundBalBefore - pAmt) * 100) / 100);
                     const accBalBefore = selAcc?.balance || 0;
                     const accBalAfter = Math.max(0, Math.round((accBalBefore - pAmt) * 100) / 100);
+                    const exceedsFundInBank = pAmt > roundCurrency(fundBalBefore) + 0.005;
+                    const exceedsAccBal = pAmt > roundCurrency(accBalBefore) + 0.005;
 
                     return (
                       <>
@@ -2298,8 +2312,8 @@ export const LoansView: React.FC<LoansViewProps> = ({
                             onChange={(e) => setPayDeductFundCategory(e.target.value)}
                             className="w-full h-8 sm:h-9 px-2.5 text-[11px] sm:text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                           >
-                            {(fundsInSelectedBank.length > 0 || unallocInBank > 0.005) && (
-                              <optgroup label={`Funds Held in ${accLabel}`}>
+                            {hasFundsInSelectedBank ? (
+                              <>
                                 {fundsInSelectedBank.map((f) => (
                                   <option key={`in-${f.name}`} value={f.name}>
                                     {f.name} — {currencySymbol}
@@ -2312,22 +2326,12 @@ export const LoansView: React.FC<LoansViewProps> = ({
                                     {formatNumber(unallocInBank)} (in {accLabel})
                                   </option>
                                 )}
-                              </optgroup>
+                              </>
+                            ) : (
+                              <option value="General Reserves / Starting Capital">
+                                No available funds in {accLabel} ({currencySymbol}0)
+                              </option>
                             )}
-                            <optgroup label="Other Goal Funds (Total Balance)">
-                              {unallocInBank <= 0.005 && (
-                                <option value="General Reserves / Starting Capital">
-                                  General Reserves / Unallocated ({currencySymbol}
-                                  {formatNumber(totalUnalloc)})
-                                </option>
-                              )}
-                              {otherFunds.map((f) => (
-                                <option key={`other-${f.name}`} value={f.name}>
-                                  {f.name} ({currencySymbol}
-                                  {formatNumber(f.currentBalance)} total)
-                                </option>
-                              ))}
-                            </optgroup>
                           </CustomSelect>
                         </div>
 
@@ -2358,6 +2362,17 @@ export const LoansView: React.FC<LoansViewProps> = ({
                             </span>
                           </div>
                         </div>
+
+                        {pAmt > 0 && (exceedsFundInBank || exceedsAccBal) && (
+                          <div className="p-2 bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                            <span>
+                              {exceedsFundInBank
+                                ? `Exceeds ${isGeneral ? 'General Reserves (Unallocated)' : payDeductFundCategory} balance in ${accLabel} (${currencySymbol}${formatNumber(fundBalBefore)} available).`
+                                : `Exceeds ${accLabel} account balance (${currencySymbol}${formatNumber(accBalBefore)} available).`}
+                            </span>
+                          </div>
+                        )}
                       </>
                     );
                   })()}
@@ -2446,7 +2461,30 @@ export const LoansView: React.FC<LoansViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="h-8 sm:h-9 px-4 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs transition-colors cursor-pointer"
+                  disabled={(() => {
+                    const pAmt = parseFloat(payAmount) || 0;
+                    if (pAmt <= 0) return true;
+                    if (paymentModalLoan.direction === 'borrowed' && payDeductAccountId) {
+                      const selAcc = ledger.accounts.find((a) => a.id === payDeductAccountId);
+                      if (!selAcc) return true;
+                      const isGeneral =
+                        payDeductFundCategory.trim().toLowerCase() === 'general reserves / starting capital';
+                      const selectedNamedFund = isGeneral
+                        ? undefined
+                        : goalFundsBreakdown.namedFunds.find((nf) => nf.name === payDeductFundCategory);
+                      const unallocInBank =
+                        goalFundsBreakdown.unallocatedByAccount.get(payDeductAccountId) || 0;
+                      const fundInBankBefore = isGeneral
+                        ? unallocInBank
+                        : selectedNamedFund?.accountBalances.get(payDeductAccountId) ?? 0;
+                      const maxDeductible = roundCurrency(Math.min(selAcc.balance, fundInBankBefore));
+                      if (pAmt > maxDeductible + 0.005 || maxDeductible <= 0) {
+                        return true;
+                      }
+                    }
+                    return false;
+                  })()}
+                  className="h-8 sm:h-9 px-4 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white shadow-xs transition-colors cursor-pointer"
                 >
                   Confirm {paymentModalLoan.direction === 'borrowed' ? 'Payment' : 'Collection'}
                 </button>

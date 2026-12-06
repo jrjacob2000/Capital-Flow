@@ -1984,5 +1984,62 @@ export function reconcileFundAndAccountSlices(
   return { reconciledFunds, categorizedNetSum };
 }
 
+export interface SourceFromBalanceValidationResult {
+  accountBalance: number;
+  fundInAccountBalance: number;
+  fundTotalBalance: number;
+  maxAvailable: number;
+  exceedsFundInAccount: boolean;
+  exceedsAccountBalance: boolean;
+  isValidAmount: boolean;
+}
 
+/**
+ * Validates that a transfer, withdrawal, or reallocation amount does not exceed:
+ * 1. The selected Goal Fund's balance held inside the selected "From" Bank Account (`fundInAccountBalance`)
+ * 2. The selected "From" Bank Account's physical balance (`accountBalance`)
+ */
+export function validateSourceFromBalance<T extends ReallocateFundSummaryLike>(
+  amount: number,
+  fromAccount: { id: string; balance: number } | undefined,
+  fundCategory: string | undefined,
+  categoryFunds: T[],
+  unallocatedFund: T | undefined,
+  priorSameAccountRefund: number = 0,
+  priorSameFundInAccountRefund: number = 0
+): SourceFromBalanceValidationResult {
+  const safeAmt = Number.isFinite(amount) ? roundCurrency(amount) : 0;
+  const accountBalance = roundCurrency(
+    Math.max(0, (fromAccount?.balance || 0) + priorSameAccountRefund)
+  );
+  const rawCat = (fundCategory || 'General Reserves / Starting Capital').trim();
+  const isGeneral = rawCat.toLowerCase() === 'general reserves / starting capital' || !rawCat;
+  const targetFundObj = isGeneral
+    ? unallocatedFund
+    : categoryFunds.find((f) => f.name.toLowerCase() === rawCat.toLowerCase());
+  const rawSlice = fromAccount
+    ? targetFundObj?.accounts.find((a) => a.accountId === fromAccount.id)?.amount ?? 0
+    : targetFundObj?.currentBalance ?? 0;
+  const fundInAccountBalance = roundCurrency(
+    Math.max(0, rawSlice + priorSameFundInAccountRefund)
+  );
+  const fundTotalBalance = roundCurrency(
+    Math.max(0, (targetFundObj?.currentBalance || 0) + priorSameFundInAccountRefund)
+  );
+  const maxAvailable = roundCurrency(Math.max(0, Math.min(accountBalance, fundInAccountBalance)));
+  const exceedsFundInAccount = safeAmt > fundInAccountBalance + 0.005;
+  const exceedsAccountBalance = safeAmt > accountBalance + 0.005;
+  const isValidAmount =
+    safeAmt > 0 && !exceedsFundInAccount && !exceedsAccountBalance && maxAvailable > 0;
+
+  return {
+    accountBalance,
+    fundInAccountBalance,
+    fundTotalBalance,
+    maxAvailable,
+    exceedsFundInAccount,
+    exceedsAccountBalance,
+    isValidAmount,
+  };
+}
 
