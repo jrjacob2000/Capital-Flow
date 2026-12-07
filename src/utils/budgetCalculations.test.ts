@@ -39,10 +39,14 @@ import {
   getHoldingAccountsForReallocateFund,
   getWithdrawFundsForSelectedAccount,
   resolveDefaultWithdrawFundForAccount,
+  resolveDefaultTransferFundForAccount,
   sortLedgerTransactionsForAggregation,
+  normalizeFundAccountSlices,
+  applyFundSliceTransfer,
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
   validateSourceFromBalance,
+  FundAccountSliceEntry,
 } from './budgetCalculations';
 import {
   isTemplateValidForPeriod,
@@ -7331,7 +7335,268 @@ describe('49. Source "From Balance" Validation & Physical Bank Transfer Edge Cas
     assert.equal(unallocTxAfter.category, undefined);
     assert.equal(unallocTxAfter.note, 'Rebalance cash after Travel Fund check');
   });
+
+  it('defaults bank transfers to General Reserves / Unallocated and cleanly exchanges a Goal Fund slice with Unallocated cash across two bank accounts', () => {
+    // Initial state:
+    // BPI Check (acc-check): ₱10,000 total = ₱3,000 General Fund + ₱7,000 Unallocated
+    // BPI Savings (acc-sav): ₱3,000 total = ₱3,000 Unallocated
+    // After Step 1 (Move ₱3,000 General Fund from BPI Check -> BPI Savings):
+    // BPI Check has ₱7,000 Unallocated (₱0 General Fund).
+    // BPI Savings has ₱3,000 General Fund + ₱3,000 Unallocated (₱6,000 total).
+    const categoryFundsAfterStep1 = [
+      {
+        id: 'fund-gen',
+        name: 'General Fund',
+        currentBalance: 3000,
+        accounts: [{ accountId: 'acc-sav', amount: 3000 }],
+      },
+    ];
+    const unallocatedAfterStep1 = {
+      id: 'fund-general-unallocated',
+      name: 'General Reserves (Unallocated)',
+      currentBalance: 10000,
+      accounts: [
+        { accountId: 'acc-check', amount: 7000 },
+        { accountId: 'acc-sav', amount: 3000 },
+      ],
+    };
+
+    // 1. When opening Transfer modal or switching From Bank Account to BPI Savings (acc-sav)
+    //    with General Reserves / Starting Capital displayed, resolveDefaultTransferFundForAccount
+    //    keeps General Reserves / Starting Capital (Unallocated) instead of flipping back to General Fund.
+    const defaultForSav = resolveDefaultTransferFundForAccount(
+      'acc-sav',
+      categoryFundsAfterStep1,
+      unallocatedAfterStep1,
+      'General Reserves / Starting Capital'
+    );
+    assert.equal(defaultForSav, 'General Reserves / Starting Capital');
+
+    // Even when currentTransferCategory is blank, resolveDefaultTransferFundForAccount defaults to Unallocated when available
+    const defaultWhenBlank = resolveDefaultTransferFundForAccount(
+      'acc-sav',
+      categoryFundsAfterStep1,
+      unallocatedAfterStep1,
+      ''
+    );
+    assert.equal(defaultWhenBlank, 'General Reserves / Starting Capital');
+
+    // When preferredFund is explicitly requested (e.g. clicking "Move Bank" on General Fund card), it selects General Fund
+    const explicitMoveBank = resolveDefaultTransferFundForAccount(
+      'acc-sav',
+      categoryFundsAfterStep1,
+      unallocatedAfterStep1,
+      '',
+      'General Fund'
+    );
+    assert.equal(explicitMoveBank, 'General Fund');
+
+    // 2. Verify full 2-step exchange (or 1-click Exchange checkbox) reconciliation:
+    //    - BPI Check (acc-check) ends with ₱10,000 Unallocated and ₱0 General Fund
+    //    - BPI Savings (acc-sav) ends with ₱3,000 General Fund and ₱0 Unallocated
+    const accountsAfterExchange = [
+      { id: 'acc-check', name: 'BPI Check', balance: 10000, color: '#2563eb' },
+      { id: 'acc-sav', name: 'BPI Savings', balance: 3000, color: '#dc2626' },
+    ];
+    const fundsAfterStep1AndStep2 = [
+      {
+        id: 'fund-gen',
+        name: 'General Fund',
+        category: 'General Savings',
+        color: '#2563eb',
+        inflow: 3000,
+        outflow: 0,
+        accounts: new Map([
+          ['acc-check', { accountId: 'acc-check', accountName: 'BPI Check', amount: 0 }],
+          ['acc-sav', { accountId: 'acc-sav', accountName: 'BPI Savings', amount: 3000 }],
+        ]),
+        txCount: 2,
+      },
+    ];
+    const reconciled = reconcileFundAndAccountSlices(
+      fundsAfterStep1AndStep2,
+      accountsAfterExchange,
+      13000
+    );
+    const generalFundReconciled = reconciled.reconciledFunds.find((rf) => rf.name === 'General Fund')!;
+    const generalFundSliceInSav = generalFundReconciled.accounts.find((s) => s.accountId === 'acc-sav');
+    const generalFundSliceInCheck = generalFundReconciled.accounts.find((s) => s.accountId === 'acc-check');
+
+    assert.equal(generalFundSliceInSav?.amount, 3000);
+    assert.equal(generalFundSliceInCheck, undefined);
+    assert.equal(reconciled.categorizedNetSum, 3000);
+    // BPI Check (₱10,000 balance) has ₱0 earmarked -> ₱10,000 Unallocated
+    // BPI Savings (₱3,000 balance) has ₱3,000 earmarked to General Fund -> ₱0 Unallocated
+    const unallocatedInCheck =
+      accountsAfterExchange[0].balance -
+      (generalFundReconciled.accounts.find((s) => s.accountId === 'acc-check')?.amount || 0);
+    const unallocatedInSav =
+      accountsAfterExchange[1].balance - (generalFundSliceInSav?.amount || 0);
+    assert.equal(unallocatedInCheck, 10000);
+    assert.equal(unallocatedInSav, 0);
+  });
+
+  it('prevents categorized transfers from reverting back to the source bank on Step 2 even when pre-validation negative/inflated slices, later-dated inflows, or other overflowing funds exist', () => {
+    // Root Cause A: Pre-validation legacy transfer (from v1.26.3) or out-of-order transfer had left
+    // BPI Check at +6,000 and BPI Savings at -3,000 for General Fund (net = 3,000).
+    // Previously, Step 1 (Transfer 3,000 General Fund from BPI Check -> BPI Savings) reduced BPI Check
+    // from +6,000 to +3,000 and brought BPI Savings from -3,000 to 0, so Step 2 (Transfer 3,000 Unallocated
+    // from BPI Savings -> BPI Check) snapped General Fund right back to BPI Check!
+    const generalSlices = new Map<string, FundAccountSliceEntry>([
+      ['acc-check', { accountId: 'acc-check', accountName: 'BPI Check', amount: 6000 }],
+      ['acc-sav', { accountId: 'acc-sav', accountName: 'BPI Savings', amount: -3000 }],
+    ]);
+    const explicitTargets: string[] = [];
+
+    // Step 1: Transfer ₱3,000 of General Fund from BPI Check -> BPI Savings
+    applyFundSliceTransfer(
+      generalSlices,
+      3000,
+      'acc-check',
+      'BPI Check',
+      'acc-sav',
+      'BPI Savings',
+      3000,
+      explicitTargets
+    );
+
+    assert.equal(generalSlices.get('acc-check')?.amount, 0);
+    assert.equal(generalSlices.get('acc-sav')?.amount, 3000);
+    assert.deepEqual(explicitTargets, ['acc-sav']);
+
+    // Root Cause B: Categorized transfer on 2026-12-06 runs before a later-dated budget_sync inflow on 2026-12-16
+    // (or same-day reallocation into General Fund)
+    const outOfOrderSlices = new Map<string, FundAccountSliceEntry>();
+    const outOfOrderTargets: string[] = [];
+    // Transfer runs when net is still 0
+    applyFundSliceTransfer(
+      outOfOrderSlices,
+      0,
+      'acc-check',
+      'BPI Check',
+      'acc-sav',
+      'BPI Savings',
+      3000,
+      outOfOrderTargets
+    );
+    // Later inflow of +3,000 into BPI Check runs, followed by normalizeFundAccountSlices
+    const checkSlice = outOfOrderSlices.get('acc-check') || {
+      accountId: 'acc-check',
+      accountName: 'BPI Check',
+      amount: 0,
+    };
+    checkSlice.amount = roundCurrency(checkSlice.amount + 3000);
+    outOfOrderSlices.set('acc-check', checkSlice);
+    normalizeFundAccountSlices(outOfOrderSlices, 3000, outOfOrderTargets);
+
+    assert.equal(outOfOrderSlices.get('acc-check')?.amount, 0);
+    assert.equal(outOfOrderSlices.get('acc-sav')?.amount, 3000);
+
+    // Same-day reallocation into General Fund sorts before same-day transfer of General Fund
+    const sameDayTxs = sortLedgerTransactionsForAggregation([
+      {
+        id: 'tx-transfer',
+        date: '2026-12-06',
+        source: 'transfer',
+        category: 'General Fund',
+      },
+      {
+        id: 'tx-realloc',
+        date: '2026-12-06',
+        source: 'reallocation',
+        category: 'General Reserves / Starting Capital',
+        toCategory: 'General Fund',
+      },
+    ]);
+    assert.deepEqual(
+      sameDayTxs.map((t) => t.id),
+      ['tx-realloc', 'tx-transfer']
+    );
+
+    // Root Cause C: Guarantee 3 in reconcileFundAndAccountSlices protects explicitTargetAccountIds ('acc-sav')
+    // when Step 2 transfers ₱3,000 Unallocated from BPI Savings -> BPI Check, even if another fund also had a raw slice in BPI Savings
+    const accountsAfterStep2 = [
+      { id: 'acc-check', name: 'BPI Check', balance: 10000, color: '#2563eb' },
+      { id: 'acc-sav', name: 'BPI Savings', balance: 3000, color: '#dc2626' },
+    ];
+    const reconciledWithAnchoring = reconcileFundAndAccountSlices(
+      [
+        {
+          id: 'fund-other',
+          name: 'Other Fund',
+          category: 'General Savings',
+          color: '#10b981',
+          inflow: 2000,
+          outflow: 0,
+          accounts: new Map([
+            ['acc-sav', { accountId: 'acc-sav', accountName: 'BPI Savings', amount: 2000 }],
+          ]),
+          txCount: 1,
+          explicitTargetAccountIds: [],
+        },
+        {
+          id: 'fund-gen',
+          name: 'General Fund',
+          category: 'General Savings',
+          color: '#2563eb',
+          inflow: 3000,
+          outflow: 0,
+          accounts: generalSlices,
+          txCount: 2,
+          explicitTargetAccountIds: ['acc-sav'],
+        },
+      ],
+      accountsAfterStep2,
+      13000,
+      [{ accountId: 'acc-sav', toAccountId: 'acc-check', amount: 3000 }]
+    );
+
+    const genReconciled = reconciledWithAnchoring.reconciledFunds.find(
+      (f) => f.name === 'General Fund'
+    )!;
+    const otherReconciled = reconciledWithAnchoring.reconciledFunds.find(
+      (f) => f.name === 'Other Fund'
+    )!;
+    // General Fund (explicitly transferred into BPI Savings) stays 100% in BPI Savings (₱3,000),
+    // while Other Fund shifts to BPI Check!
+    assert.equal(
+      genReconciled.accounts.find((a) => a.accountId === 'acc-sav')?.amount,
+      3000
+    );
+    assert.equal(
+      genReconciled.accounts.find((a) => a.accountId === 'acc-check'),
+      undefined
+    );
+    assert.equal(
+      otherReconciled.accounts.find((a) => a.accountId === 'acc-check')?.amount,
+      2000
+    );
+
+    // Probe: Same-day manual transactions (withdrawal -> deposit -> transfer) with tx-manual-<timestamp> IDs
+    // preserve exact creation timestamp order so an earlier same-day withdrawal never runs after a later transfer
+    const timestampedSameDay = sortLedgerTransactionsForAggregation([
+      {
+        id: 'tx-manual-1765000003000-cccc',
+        date: '2026-12-06',
+        source: 'transfer',
+        category: 'General Fund',
+      },
+      {
+        id: 'tx-manual-1765000001000-aaaa',
+        date: '2026-12-06',
+        source: 'withdrawal',
+        category: 'General Fund',
+      },
+      {
+        id: 'tx-manual-1765000002000-bbbb',
+        date: '2026-12-06',
+        source: 'manual_deposit',
+        category: 'General Fund',
+      },
+    ]);
+    assert.deepEqual(
+      timestampedSameDay.map((t) => t.source),
+      ['withdrawal', 'manual_deposit', 'transfer']
+    );
+  });
 });
-
-
-

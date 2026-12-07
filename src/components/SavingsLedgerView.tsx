@@ -45,7 +45,10 @@ import {
   getHoldingAccountsForReallocateFund,
   getWithdrawFundsForSelectedAccount,
   resolveDefaultWithdrawFundForAccount,
+  resolveDefaultTransferFundForAccount,
   sortLedgerTransactionsForAggregation,
+  normalizeFundAccountSlices,
+  applyFundSliceTransfer,
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
   validateSourceFromBalance,
@@ -208,6 +211,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
   const [transferCategory, setTransferCategory] = useState('General Reserves / Starting Capital');
   const [transferNote, setTransferNote] = useState('');
   const [transferDate, setTransferDate] = useState(new Date().toISOString().split('T')[0]);
+  const [swapWithTargetUnallocated, setSwapWithTargetUnallocated] = useState(false);
 
   // Form states - Reallocate Category Funds
   const [isReallocateModalOpen, setIsReallocateModalOpen] = useState(false);
@@ -472,6 +476,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
         latestDate?: string;
         plannedAnnualTarget?: number;
         savedThisYear?: number;
+        explicitTargetAccountIds?: string[];
       }
     >();
 
@@ -528,6 +533,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           outflow: 0,
           accounts: new Map(),
           txCount: 0,
+          explicitTargetAccountIds: [],
         });
       }
       return fundMap.get(key)!;
@@ -603,11 +609,6 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
       const accName = accObj ? accObj.name : tx.accountName;
 
       if (tx.source === 'transfer') {
-        transferTxs.push({
-          accountId: tx.accountId,
-          toAccountId: tx.toAccountId,
-          amount: amt,
-        });
         if (
           tx.category &&
           tx.category.trim().toLowerCase() !== 'general reserves / starting capital'
@@ -617,34 +618,33 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           if (!targetFund.latestDate || new Date(tx.date) > new Date(targetFund.latestDate)) {
             targetFund.latestDate = tx.date;
           }
-          const deductedSlices = applyFundSliceOutflow(
+          const toAccObj = tx.toAccountId
+            ? ledger.accounts.find((a) => a.id === tx.toAccountId)
+            : undefined;
+          const toAccName = toAccObj ? toAccObj.name : (tx.toAccountName || 'Account');
+          if (!targetFund.explicitTargetAccountIds) {
+            targetFund.explicitTargetAccountIds = [];
+          }
+          const currentNet = Math.max(
+            0,
+            roundCurrency(targetFund.inflow - targetFund.outflow)
+          );
+          applyFundSliceTransfer(
             targetFund.accounts,
+            currentNet,
             tx.accountId,
             accName,
-            amt
+            tx.toAccountId,
+            toAccName,
+            amt,
+            targetFund.explicitTargetAccountIds
           );
-          if (tx.accountId) {
-            deductedSlices.forEach((d) => {
-              if (d.accountId && d.accountId !== tx.accountId && d.amount > 0.005) {
-                spilloverTxs.push({
-                  fromAccountId: tx.accountId,
-                  absorbedByAccountId: d.accountId,
-                  amount: d.amount,
-                });
-              }
-            });
-          }
-          if (tx.toAccountId) {
-            const toAccObj = ledger.accounts.find((a) => a.id === tx.toAccountId);
-            const toAccName = toAccObj ? toAccObj.name : (tx.toAccountName || 'Account');
-            const toAcc = targetFund.accounts.get(tx.toAccountId) || {
-              accountId: tx.toAccountId,
-              accountName: toAccName,
-              amount: 0,
-            };
-            toAcc.amount = roundCurrency(toAcc.amount + amt);
-            targetFund.accounts.set(tx.toAccountId, toAcc);
-          }
+        } else {
+          transferTxs.push({
+            accountId: tx.accountId,
+            toAccountId: tx.toAccountId,
+            amount: amt,
+          });
         }
         return;
       }
@@ -701,6 +701,13 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
             };
             toAcc.amount = roundCurrency(toAcc.amount + amt);
             toFund.accounts.set(tx.accountId, toAcc);
+          }
+          if (Array.from(toFund.accounts.values()).some((s) => s.amount < 0)) {
+            normalizeFundAccountSlices(
+              toFund.accounts,
+              Math.max(0, roundCurrency(toFund.inflow - toFund.outflow)),
+              toFund.explicitTargetAccountIds
+            );
           }
         }
         return;
@@ -810,7 +817,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
             return;
           }
           const legacySyncFundFromNote =
-            tx.source === 'budget_sync' && /^Budget Sync:\s*/i.test(tx.note || '')
+            tx.source === 'budget_sync' && cleanNote
               ? findClosestSinkingFundMatch(cleanNote, knownCanonicalPool)
               : null;
           fundName = rawCatTrim
@@ -861,6 +868,13 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
         };
         currentAcc.amount = roundCurrency(currentAcc.amount + amt);
         fund.accounts.set(tx.accountId, currentAcc);
+        if (Array.from(fund.accounts.values()).some((s) => s.amount < 0)) {
+          normalizeFundAccountSlices(
+            fund.accounts,
+            Math.max(0, roundCurrency(fund.inflow - fund.outflow)),
+            fund.explicitTargetAccountIds
+          );
+        }
       }
     });
 
@@ -1086,14 +1100,15 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
         }
       }
       setTransferCategory(
-        resolveDefaultWithdrawFundForAccount(
+        resolveDefaultTransferFundForAccount(
           targetFromAccId,
           categoryFunds,
           unallocatedFund,
-          transferCategory,
+          fundName ? transferCategory : 'General Reserves / Starting Capital',
           fundName
         )
       );
+      setSwapWithTargetUnallocated(false);
       if (amount !== undefined && amount > 0) {
         setTransferAmount(String(roundCurrency(amount)));
       }
@@ -1258,7 +1273,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
       ledger.accounts.find((a) => a.id === transferToAccountId) ||
       ledger.accounts.find((a) => a.id !== fromAcc.id) ||
       ledger.accounts[0];
-    const effectiveCategory = resolveDefaultWithdrawFundForAccount(
+    const effectiveCategory = resolveDefaultTransferFundForAccount(
       fromAcc.id,
       categoryFunds,
       unallocatedFund,
@@ -1275,6 +1290,14 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
 
     const isGeneral =
       effectiveCategory.trim().toLowerCase() === 'general reserves / starting capital';
+    const unallocInToBank =
+      unallocatedFund?.accounts.find((a) => a.accountId === toAcc.id)?.amount || 0;
+    const shouldSwapUnallocated =
+      !isGeneral && swapWithTargetUnallocated && unallocInToBank > 0.005;
+    if (shouldSwapUnallocated && amountNum > unallocInToBank + 0.005) {
+      return;
+    }
+
     const { year, period } = parseDateYearAndPeriod(transferDate);
 
     onAddTransaction({
@@ -1295,8 +1318,26 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           : `Transfer ${effectiveCategory} from ${fromAcc.name} to ${toAcc.name}`),
     });
 
+    if (shouldSwapUnallocated) {
+      onAddTransaction({
+        date: transferDate,
+        year,
+        period,
+        amount: amountNum,
+        accountId: toAcc.id,
+        accountName: toAcc.name,
+        toAccountId: fromAcc.id,
+        toAccountName: fromAcc.name,
+        source: 'transfer',
+        category: 'General Reserves / Starting Capital',
+        note: `Exchange Unallocated with ${effectiveCategory} from ${toAcc.name} to ${fromAcc.name}`,
+      });
+    }
+
     setTransferAmount('');
     setTransferNote('');
+    setTransferCategory('General Reserves / Starting Capital');
+    setSwapWithTargetUnallocated(false);
     setIsTransactionModalOpen(false);
   };
 
@@ -2638,11 +2679,11 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     if (other) setTransferToAccountId(other.id);
                   }
                   setTransferCategory(
-                    resolveDefaultWithdrawFundForAccount(
+                    resolveDefaultTransferFundForAccount(
                       transferFromAccountId,
                       categoryFunds,
                       unallocatedFund,
-                      transferCategory
+                      'General Reserves / Starting Capital'
                     )
                   );
                 }}
@@ -3190,17 +3231,23 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     <AccountSelectDropdown
                       value={transferFromAccountId}
                       onChange={(newFrom) => {
+                        const currentDisplayedCategory = resolveDefaultTransferFundForAccount(
+                          transferFromAccountId,
+                          categoryFunds,
+                          unallocatedFund,
+                          transferCategory
+                        );
                         setTransferFromAccountId(newFrom);
                         if (newFrom === transferToAccountId) {
                           const other = ledger.accounts.find((a) => a.id !== newFrom);
                           if (other) setTransferToAccountId(other.id);
                         }
                         setTransferCategory(
-                          resolveDefaultWithdrawFundForAccount(
+                          resolveDefaultTransferFundForAccount(
                             newFrom,
                             categoryFunds,
                             unallocatedFund,
-                            transferCategory
+                            currentDisplayedCategory
                           )
                         );
                       }}
@@ -3232,7 +3279,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     </label>
                     {(() => {
                       const fromAcc = ledger.accounts.find((a) => a.id === transferFromAccountId) || ledger.accounts[0];
-                      const effectiveTransferCategory = resolveDefaultWithdrawFundForAccount(
+                      const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
                         fromAcc?.id,
                         categoryFunds,
                         unallocatedFund,
@@ -3269,7 +3316,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                       categoryFunds,
                       unallocatedFund
                     );
-                    const effectiveTransferCategory = resolveDefaultWithdrawFundForAccount(
+                    const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
                       fromAcc?.id,
                       categoryFunds,
                       unallocatedFund,
@@ -3279,21 +3326,26 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     return (
                       <CustomSelect
                         value={effectiveTransferCategory}
-                        onChange={(e) => setTransferCategory(e.target.value)}
+                        onChange={(e) => {
+                          setTransferCategory(e.target.value);
+                          if (e.target.value.trim().toLowerCase() === 'general reserves / starting capital') {
+                            setSwapWithTargetUnallocated(false);
+                          }
+                        }}
                         className="w-full min-w-0 h-8 sm:h-9 px-2 sm:px-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-[11px] sm:text-xs font-medium text-slate-900 dark:text-white outline-none"
                       >
                         {hasFundsInSelectedBank ? (
                           <>
-                            {fundsInFromBank.map(({ fund, inBankAmount }) => (
-                              <option key={fund.id} value={fund.name}>
-                                {fund.name} ({currencySymbol}{formatNumber(inBankAmount)} in {accLabel})
-                              </option>
-                            ))}
                             {unallocInFromBank > 0 && (
                               <option value="General Reserves / Starting Capital">
                                 General Reserves / Unallocated ({currencySymbol}{formatNumber(unallocInFromBank)} in {accLabel})
                               </option>
                             )}
+                            {fundsInFromBank.map(({ fund, inBankAmount }) => (
+                              <option key={fund.id} value={fund.name}>
+                                {fund.name} ({currencySymbol}{formatNumber(inBankAmount)} in {accLabel})
+                              </option>
+                            ))}
                           </>
                         ) : (
                           <option value="General Reserves / Starting Capital">
@@ -3305,6 +3357,43 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                   })()}
                 </div>
 
+                {/* Optional 1-Click Exchange with Unallocated in Target Bank */}
+                {(() => {
+                  const fromAcc = ledger.accounts.find((a) => a.id === transferFromAccountId) || ledger.accounts[0];
+                  const toAcc =
+                    ledger.accounts.find((a) => a.id === transferToAccountId) ||
+                    ledger.accounts.find((a) => a.id !== fromAcc?.id) ||
+                    ledger.accounts[0];
+                  const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
+                    fromAcc?.id,
+                    categoryFunds,
+                    unallocatedFund,
+                    transferCategory
+                  );
+                  const isGeneral =
+                    effectiveTransferCategory.trim().toLowerCase() === 'general reserves / starting capital';
+                  const unallocInToBank =
+                    unallocatedFund?.accounts.find((a) => a.accountId === toAcc?.id)?.amount || 0;
+                  if (isGeneral || !toAcc || unallocInToBank <= 0.005) return null;
+
+                  return (
+                    <label className="flex items-start gap-2 p-2 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200/70 dark:border-indigo-800/70 cursor-pointer text-[11px]">
+                      <input
+                        type="checkbox"
+                        checked={swapWithTargetUnallocated}
+                        onChange={(e) => setSwapWithTargetUnallocated(e.target.checked)}
+                        className="mt-0.5 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                      />
+                      <span className="text-slate-700 dark:text-slate-200 leading-snug">
+                        <strong>Exchange with Unallocated in {toAcc.name}</strong> ({currencySymbol}
+                        {formatNumber(unallocInToBank)} available) &mdash; swaps{' '}
+                        <strong>{effectiveTransferCategory}</strong> into {toAcc.name} and moves the same
+                        Unallocated amount to {fromAcc?.name} so both Bank Account totals stay unchanged.
+                      </span>
+                    </label>
+                  );
+                })()}
+
                 <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
                   <div className="min-w-0">
                     <div className="flex items-center justify-between gap-1 h-4 mb-1">
@@ -3312,7 +3401,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                       {(() => {
                         const fromAcc = ledger.accounts.find((a) => a.id === transferFromAccountId) || ledger.accounts[0];
                         if (!fromAcc) return null;
-                        const effectiveTransferCategory = resolveDefaultWithdrawFundForAccount(
+                        const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
                           fromAcc.id,
                           categoryFunds,
                           unallocatedFund,
@@ -3339,7 +3428,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     </div>
                     {(() => {
                       const fromAcc = ledger.accounts.find((a) => a.id === transferFromAccountId) || ledger.accounts[0];
-                      const effectiveTransferCategory = resolveDefaultWithdrawFundForAccount(
+                      const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
                         fromAcc?.id,
                         categoryFunds,
                         unallocatedFund,
@@ -3392,7 +3481,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     ledger.accounts.find((a) => a.id !== fromAcc?.id) ||
                     ledger.accounts[0];
                   const tAmt = parseFloat(transferAmount) || 0;
-                  const effectiveTransferCategory = resolveDefaultWithdrawFundForAccount(
+                  const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
                     fromAcc?.id,
                     categoryFunds,
                     unallocatedFund,
@@ -3449,9 +3538,13 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
 
                 {(() => {
                   const fromAcc = ledger.accounts.find((a) => a.id === transferFromAccountId) || ledger.accounts[0];
+                  const toAcc =
+                    ledger.accounts.find((a) => a.id === transferToAccountId) ||
+                    ledger.accounts.find((a) => a.id !== fromAcc?.id) ||
+                    ledger.accounts[0];
                   const tAmt = parseFloat(transferAmount) || 0;
                   if (!fromAcc || tAmt <= 0) return null;
-                  const effectiveTransferCategory = resolveDefaultWithdrawFundForAccount(
+                  const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
                     fromAcc.id,
                     categoryFunds,
                     unallocatedFund,
@@ -3469,7 +3562,16 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     categoryFunds,
                     unallocatedFund
                   );
-                  if (!fromValidation.exceedsFundInAccount && !fromValidation.exceedsAccountBalance) {
+                  const unallocInToBank =
+                    unallocatedFund?.accounts.find((a) => a.accountId === toAcc?.id)?.amount || 0;
+                  const exceedsTargetSwapUnalloc =
+                    !isGeneral && swapWithTargetUnallocated && tAmt > unallocInToBank + 0.005;
+
+                  if (
+                    !fromValidation.exceedsFundInAccount &&
+                    !fromValidation.exceedsAccountBalance &&
+                    !exceedsTargetSwapUnalloc
+                  ) {
                     return null;
                   }
                   return (
@@ -3478,7 +3580,9 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                       <span>
                         {fromValidation.exceedsFundInAccount
                           ? `Exceeds ${displayFundName} balance in ${fromAcc.name} (${currencySymbol}${formatNumber(fromValidation.fundInAccountBalance)} available).`
-                          : `Exceeds ${fromAcc.name} account balance (${currencySymbol}${formatNumber(fromValidation.accountBalance)} available).`}
+                          : fromValidation.exceedsAccountBalance
+                            ? `Exceeds ${fromAcc.name} account balance (${currencySymbol}${formatNumber(fromValidation.accountBalance)} available).`
+                            : `Exceeds Unallocated balance in ${toAcc?.name} for exchange (${currencySymbol}${formatNumber(unallocInToBank)} available).`}
                       </span>
                     </div>
                   );
@@ -3509,13 +3613,19 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                     type="submit"
                     disabled={(() => {
                       const fromAcc = ledger.accounts.find((a) => a.id === transferFromAccountId) || ledger.accounts[0];
+                      const toAcc =
+                        ledger.accounts.find((a) => a.id === transferToAccountId) ||
+                        ledger.accounts.find((a) => a.id !== fromAcc?.id) ||
+                        ledger.accounts[0];
                       const tAmt = parseFloat(transferAmount) || 0;
-                      const effectiveTransferCategory = resolveDefaultWithdrawFundForAccount(
+                      const effectiveTransferCategory = resolveDefaultTransferFundForAccount(
                         fromAcc?.id,
                         categoryFunds,
                         unallocatedFund,
                         transferCategory
                       );
+                      const isGeneral =
+                        effectiveTransferCategory.trim().toLowerCase() === 'general reserves / starting capital';
                       const fromValidation = validateSourceFromBalance(
                         tAmt,
                         fromAcc,
@@ -3523,9 +3633,14 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                         categoryFunds,
                         unallocatedFund
                       );
+                      const unallocInToBank =
+                        unallocatedFund?.accounts.find((a) => a.accountId === toAcc?.id)?.amount || 0;
+                      const exceedsTargetSwapUnalloc =
+                        !isGeneral && swapWithTargetUnallocated && tAmt > unallocInToBank + 0.005;
                       return (
                         !fromAcc ||
                         !fromValidation.isValidAmount ||
+                        exceedsTargetSwapUnalloc ||
                         transferFromAccountId === transferToAccountId
                       );
                     })()}

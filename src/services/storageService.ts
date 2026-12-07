@@ -54,6 +54,8 @@ import {
   getPeriodItemExclusionKeys,
   shouldTemplateDisplayInBudget,
   sortLedgerTransactionsForAggregation,
+  normalizeFundAccountSlices,
+  applyFundSliceTransfer,
   applyFundSliceOutflow,
   getLoanPaymentPrincipalPortion,
   computePeriodicLoanBreakdown,
@@ -1240,17 +1242,35 @@ export class FinanceStorageService {
     let migrated = false;
     const accounts = Array.isArray(ledger.accounts) ? ledger.accounts : [];
     const fundSlices = new Map<string, Map<string, FundAccountSliceEntry>>();
+    const fundNetMap = new Map<string, number>();
 
-    const getFundMap = (rawName?: string): Map<string, FundAccountSliceEntry> | null => {
+    const getFundKey = (rawName?: string): string | null => {
       const trimmed = (rawName || '').trim();
       if (!trimmed || trimmed.toLowerCase() === 'general reserves / starting capital') {
         return null;
       }
-      const key = trimmed.toLowerCase();
+      return trimmed.toLowerCase();
+    };
+
+    const getFundMap = (rawName?: string): Map<string, FundAccountSliceEntry> | null => {
+      const key = getFundKey(rawName);
+      if (!key) return null;
       if (!fundSlices.has(key)) {
         fundSlices.set(key, new Map());
       }
       return fundSlices.get(key)!;
+    };
+
+    const addFundNet = (rawName: string | undefined, delta: number) => {
+      const key = getFundKey(rawName);
+      if (!key) return;
+      const cur = fundNetMap.get(key) || 0;
+      fundNetMap.set(key, Math.max(0, roundCurrency(cur + delta)));
+    };
+
+    const getFundNet = (rawName?: string): number => {
+      const key = getFundKey(rawName);
+      return key ? fundNetMap.get(key) || 0 : 0;
     };
 
     const ordered = sortLedgerTransactionsForAggregation(ledger.transactions);
@@ -1263,19 +1283,18 @@ export class FinanceStorageService {
 
       if (tx.source === 'transfer') {
         const fMap = getFundMap(tx.category);
-        if (fMap) {
-          applyFundSliceOutflow(fMap, tx.accountId, accName, amt);
-          if (tx.toAccountId) {
-            const toAccObj = accounts.find((a) => a.id === tx.toAccountId);
-            const toAccName = toAccObj ? toAccObj.name : (tx.toAccountName || 'Account');
-            const cur = fMap.get(tx.toAccountId) || {
-              accountId: tx.toAccountId,
-              accountName: toAccName,
-              amount: 0,
-            };
-            cur.amount = roundCurrency(cur.amount + amt);
-            fMap.set(tx.toAccountId, cur);
-          }
+        if (fMap && tx.toAccountId) {
+          const toAccObj = accounts.find((a) => a.id === tx.toAccountId);
+          const toAccName = toAccObj ? toAccObj.name : (tx.toAccountName || 'Account');
+          applyFundSliceTransfer(
+            fMap,
+            getFundNet(tx.category),
+            tx.accountId,
+            accName,
+            tx.toAccountId,
+            toAccName,
+            amt
+          );
         }
         continue;
       }
@@ -1304,10 +1323,12 @@ export class FinanceStorageService {
               }
             }
           }
+          addFundNet(tx.category, -amt);
           deducted = applyFundSliceOutflow(fromMap, tx.accountId, tx.accountName, amt);
         }
 
         if (toMap) {
+          addFundNet(tx.toCategory, amt);
           if (deducted.length > 0) {
             for (const d of deducted) {
               const cur = toMap.get(d.accountId) || {
@@ -1327,6 +1348,9 @@ export class FinanceStorageService {
             cur.amount = roundCurrency(cur.amount + amt);
             toMap.set(tx.accountId, cur);
           }
+          if (Array.from(toMap.values()).some((s) => s.amount < 0)) {
+            normalizeFundAccountSlices(toMap, getFundNet(tx.toCategory));
+          }
         }
         continue;
       }
@@ -1345,8 +1369,10 @@ export class FinanceStorageService {
       if (!fMap) continue;
 
       if (tx.source === 'withdrawal') {
+        addFundNet(rawFund, -amt);
         applyFundSliceOutflow(fMap, tx.accountId, accName, amt);
       } else if (tx.accountId) {
+        addFundNet(rawFund, amt);
         const cur = fMap.get(tx.accountId) || {
           accountId: tx.accountId,
           accountName: accName,
@@ -1354,6 +1380,9 @@ export class FinanceStorageService {
         };
         cur.amount = roundCurrency(cur.amount + amt);
         fMap.set(tx.accountId, cur);
+        if (Array.from(fMap.values()).some((s) => s.amount < 0)) {
+          normalizeFundAccountSlices(fMap, getFundNet(rawFund));
+        }
       }
     }
 
@@ -1392,8 +1421,7 @@ export class FinanceStorageService {
             const updated = { ...tx };
             if (
               updated.category &&
-              updated.category.trim().toLowerCase() !== 'general reserves / starting capital' &&
-              updated.source !== 'transfer'
+              updated.category.trim().toLowerCase() !== 'general reserves / starting capital'
             ) {
               const canonCat = resolveCanonicalSinkingFundName(updated.category, updated.category);
               if (canonCat !== updated.category) {
@@ -1916,6 +1944,8 @@ export class FinanceStorageService {
     }
   }
 
+  private static lastManualTxTimestamp = 0;
+
   /**
    * Adds a direct transaction (yield, deposit, withdrawal, transfer, reallocation) to the Funds ledger
    */
@@ -1923,9 +1953,11 @@ export class FinanceStorageService {
     txData: Omit<SavingsTransaction, 'id' | 'runningTotalCapital'>
   ): { ledger: SavingsLedgerData; newTx: SavingsTransaction } {
     const currentLedger = FinanceStorageService.loadLocalSavingsLedger();
+    const nowTs = Math.max(Date.now(), FinanceStorageService.lastManualTxTimestamp + 1);
+    FinanceStorageService.lastManualTxTimestamp = nowTs;
     const newTx: SavingsTransaction = {
       ...txData,
-      id: `tx-manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `tx-manual-${nowTs}-${Math.random().toString(36).slice(2, 6)}`,
     };
     currentLedger.transactions.push(newTx);
     FinanceStorageService.applyTxBalanceEffect(currentLedger.accounts, newTx, false);

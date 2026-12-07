@@ -1494,6 +1494,62 @@ export function resolveDefaultWithdrawFundForAccount<
   return 'General Reserves / Starting Capital';
 }
 
+/**
+ * Resolves the default Goal Fund / Reserve to select in the Transfer Between Bank Accounts modal.
+ * Unlike Withdraw (which prioritizes named Goal Funds), generic Bank Account transfers prioritize
+ * General Reserves / Unallocated when available in the source Bank Account unless a specific Goal Fund
+ * was explicitly requested or is currently selected and present in that account.
+ */
+export function resolveDefaultTransferFundForAccount<
+  TFund extends {
+    id: string;
+    name: string;
+    currentBalance: number;
+    accounts: { accountId: string; amount: number }[];
+  }
+>(
+  accountId: string | undefined,
+  categoryFunds: TFund[],
+  unallocatedFund?: TFund,
+  currentTransferCategory?: string,
+  preferredFund?: string
+): string {
+  const { namedFundsInAccount, unallocatedInAccount } =
+    getWithdrawFundsForSelectedAccount(accountId, categoryFunds, unallocatedFund);
+
+  if (preferredFund) {
+    const isPrefUnalloc =
+      preferredFund.trim().toLowerCase() === 'general reserves / starting capital';
+    if (isPrefUnalloc && unallocatedInAccount > 0) {
+      return 'General Reserves / Starting Capital';
+    }
+    if (namedFundsInAccount.some((item) => item.fund.name === preferredFund)) {
+      return preferredFund;
+    }
+  }
+
+  if (currentTransferCategory) {
+    const isCurrUnalloc =
+      currentTransferCategory.trim().toLowerCase() === 'general reserves / starting capital';
+    if (isCurrUnalloc && unallocatedInAccount > 0) {
+      return 'General Reserves / Starting Capital';
+    }
+    if (namedFundsInAccount.some((item) => item.fund.name === currentTransferCategory)) {
+      return currentTransferCategory;
+    }
+  }
+
+  if (unallocatedInAccount > 0) {
+    return 'General Reserves / Starting Capital';
+  }
+
+  if (namedFundsInAccount.length > 0) {
+    return namedFundsInAccount[0].fund.name;
+  }
+
+  return 'General Reserves / Starting Capital';
+}
+
 export interface FundAccountSliceEntry {
   accountId: string;
   accountName: string;
@@ -1512,6 +1568,7 @@ export interface ReconcilableFundInput {
   latestDate?: string;
   plannedAnnualTarget?: number;
   savedThisYear?: number;
+  explicitTargetAccountIds?: string[];
 }
 
 export interface ReconciledFundAccountSlice {
@@ -1541,10 +1598,16 @@ export interface ReconciledFundSummary {
 
 /**
  * Sorts ledger transactions chronologically ascending, ordering same-day transactions
- * as: inflows (budget_sync, manual_deposit, interest_yield) -> transfer -> reallocation -> withdrawal.
+ * as: inflows (budget_sync, manual_deposit, interest_yield) -> transfer/reallocation (by creation timestamp if available, or reallocation before transfer when reallocating into the transferred fund) -> withdrawal.
  */
 export function sortLedgerTransactionsForAggregation<
-  T extends { date: string; source: string }
+  T extends {
+    id?: string;
+    date: string;
+    source: string;
+    category?: string;
+    toCategory?: string;
+  }
 >(transactions: T[]): T[] {
   const sourceOrder = (source: string): number => {
     if (
@@ -1560,6 +1623,12 @@ export function sortLedgerTransactionsForAggregation<
     return 4;
   };
 
+  const extractManualTimestamp = (id?: string): number | null => {
+    if (!id) return null;
+    const match = /^tx-manual-(\d{10,})-/.exec(id);
+    return match ? Number(match[1]) : null;
+  };
+
   return [...transactions].sort((a, b) => {
     const timeA = new Date(a.date).getTime();
     const timeB = new Date(b.date).getTime();
@@ -1568,8 +1637,194 @@ export function sortLedgerTransactionsForAggregation<
     if (safeA !== safeB) {
       return safeA - safeB;
     }
-    return sourceOrder(a.source) - sourceOrder(b.source);
+    const tsA = extractManualTimestamp(a.id);
+    const tsB = extractManualTimestamp(b.id);
+    if (tsA !== null && tsB !== null && tsA !== tsB) {
+      return tsA - tsB;
+    }
+    const orderA = sourceOrder(a.source);
+    const orderB = sourceOrder(b.source);
+    if (
+      (orderA === 1 || orderA === 2) &&
+      (orderB === 1 || orderB === 2)
+    ) {
+      // If a same-day reallocation credits the exact fund that a same-day transfer moves (and timestamps don't order them), run the reallocation first
+      const aCat = (a.category || '').trim().toLowerCase();
+      const aToCat = (a.toCategory || '').trim().toLowerCase();
+      const bCat = (b.category || '').trim().toLowerCase();
+      const bToCat = (b.toCategory || '').trim().toLowerCase();
+      if (
+        a.source === 'reallocation' &&
+        b.source === 'transfer' &&
+        aToCat &&
+        aToCat === bCat
+      ) {
+        return -1;
+      }
+      if (
+        b.source === 'reallocation' &&
+        a.source === 'transfer' &&
+        bToCat &&
+        bToCat === aCat
+      ) {
+        return 1;
+      }
+    }
+    return orderA - orderB;
   });
+}
+
+/**
+ * Normalizes a Goal Fund's per-account slices against its current net balance:
+ * - Clears any negative slices (< 0) to 0 when currentNetBalance > 0
+ * - Clamps positive slices so sum(positiveSlices) never exceeds currentNetBalance,
+ *   preserving slices in preferredKeepAccountIds (such as explicit transfer targets) first.
+ */
+export function normalizeFundAccountSlices(
+  accountsMap: Map<string, FundAccountSliceEntry>,
+  currentNetBalance: number,
+  preferredKeepAccountIds?: string[]
+): void {
+  const net = roundCurrency(Math.max(0, currentNetBalance));
+  if (net <= 0.005) return;
+
+  for (const [accId, entry] of accountsMap.entries()) {
+    if (entry.amount < 0) {
+      entry.amount = 0;
+      accountsMap.set(accId, entry);
+    }
+  }
+
+  const keepSet = new Set(preferredKeepAccountIds || []);
+  const positiveEntries = Array.from(accountsMap.values()).filter(
+    (s) => s.amount > 0.005
+  );
+  const posSum = roundCurrency(
+    positiveEntries.reduce((sum, s) => sum + s.amount, 0)
+  );
+  if (posSum <= net + 0.005) return;
+
+  let excess = roundCurrency(posSum - net);
+  // Deduct excess from non-preferred accounts first, then from smaller slices
+  const orderedForDeduction = [...positiveEntries].sort((a, b) => {
+    const aKeep = keepSet.has(a.accountId);
+    const bKeep = keepSet.has(b.accountId);
+    if (aKeep !== bKeep) return aKeep ? 1 : -1;
+    return a.amount - b.amount;
+  });
+
+  for (const entry of orderedForDeduction) {
+    if (excess <= 0.005) break;
+    const deduct = roundCurrency(Math.min(entry.amount, excess));
+    entry.amount = roundCurrency(entry.amount - deduct);
+    accountsMap.set(entry.accountId, entry);
+    excess = roundCurrency(excess - deduct);
+  }
+}
+
+/**
+ * Moves a Goal Fund's slice from `fromAccountId` to `toAccountId` during a categorized bank transfer.
+ * Unlike withdrawals, a transfer never creates negative slices when the fund has a positive net balance,
+ * never deducts from `toAccountId` only to re-add it, and never inflates positive slices above the fund's net balance.
+ */
+export function applyFundSliceTransfer(
+  accountsMap: Map<string, FundAccountSliceEntry>,
+  currentNetBalance: number,
+  fromAccountId: string | undefined,
+  fromAccountName: string,
+  toAccountId: string | undefined,
+  toAccountName: string,
+  amount: number,
+  explicitTargetAccountIds?: string[]
+): void {
+  const transferAmt = roundCurrency(Math.max(0, amount));
+  const fromId = (fromAccountId || '').trim();
+  const toId = (toAccountId || '').trim();
+  if (transferAmt <= 0 || !toId || fromId === toId) return;
+
+  const net = roundCurrency(Math.max(0, currentNetBalance));
+  if (net > 0.005) {
+    normalizeFundAccountSlices(accountsMap, net, explicitTargetAccountIds);
+  }
+
+  if (explicitTargetAccountIds) {
+    const fromIdx = explicitTargetAccountIds.indexOf(fromId);
+    if (fromIdx !== -1) {
+      explicitTargetAccountIds.splice(fromIdx, 1);
+    }
+    const existingToIdx = explicitTargetAccountIds.indexOf(toId);
+    if (existingToIdx !== -1) {
+      explicitTargetAccountIds.splice(existingToIdx, 1);
+    }
+    explicitTargetAccountIds.unshift(toId);
+  }
+
+  const effectiveCap =
+    net > 0.005 ? roundCurrency(Math.min(transferAmt, net)) : transferAmt;
+  let rem = effectiveCap;
+  let deductedFromNonTarget = 0;
+
+  if (fromId) {
+    const fromSlice = accountsMap.get(fromId);
+    if (fromSlice && fromSlice.amount > 0.005) {
+      const take = roundCurrency(Math.min(rem, fromSlice.amount));
+      fromSlice.amount = roundCurrency(fromSlice.amount - take);
+      accountsMap.set(fromId, fromSlice);
+      rem = roundCurrency(rem - take);
+      deductedFromNonTarget = roundCurrency(deductedFromNonTarget + take);
+    }
+  }
+
+  if (rem > 0.005) {
+    const otherHolders = Array.from(accountsMap.values())
+      .filter(
+        (s) => s.amount > 0.005 && s.accountId !== fromId && s.accountId !== toId
+      )
+      .sort((a, b) => b.amount - a.amount);
+
+    for (const holder of otherHolders) {
+      if (rem <= 0.005) break;
+      const take = roundCurrency(Math.min(rem, holder.amount));
+      holder.amount = roundCurrency(holder.amount - take);
+      accountsMap.set(holder.accountId, holder);
+      rem = roundCurrency(rem - take);
+      deductedFromNonTarget = roundCurrency(deductedFromNonTarget + take);
+    }
+  }
+
+  if (deductedFromNonTarget > 0.005) {
+    const toSlice = accountsMap.get(toId) || {
+      accountId: toId,
+      accountName: toAccountName,
+      amount: 0,
+    };
+    toSlice.accountName = toAccountName || toSlice.accountName;
+    toSlice.amount = roundCurrency(toSlice.amount + deductedFromNonTarget);
+    accountsMap.set(toId, toSlice);
+  } else if (net <= 0.005) {
+    // Transfer occurred chronologically before the fund's inflow transactions: record pending shift
+    if (fromId) {
+      const fromSlice = accountsMap.get(fromId) || {
+        accountId: fromId,
+        accountName: fromAccountName,
+        amount: 0,
+      };
+      fromSlice.amount = roundCurrency(fromSlice.amount - effectiveCap);
+      accountsMap.set(fromId, fromSlice);
+    }
+    const toSlice = accountsMap.get(toId) || {
+      accountId: toId,
+      accountName: toAccountName,
+      amount: 0,
+    };
+    toSlice.accountName = toAccountName || toSlice.accountName;
+    toSlice.amount = roundCurrency(toSlice.amount + effectiveCap);
+    accountsMap.set(toId, toSlice);
+  }
+
+  if (net > 0.005) {
+    normalizeFundAccountSlices(accountsMap, net, explicitTargetAccountIds);
+  }
 }
 
 /**
@@ -1671,6 +1926,7 @@ export function reconcileFundAndAccountSlices(
   categorizedNetSum: number;
 } {
   const reconciledFunds: ReconciledFundSummary[] = [];
+  const explicitTargetByFundId = new Map<string, Set<string>>();
 
   // Map: sourceAccountId -> Map<absorbedByAccountId, remainingCredit>
   const spilloverCredits = new Map<string, Map<string, number>>();
@@ -1710,6 +1966,9 @@ export function reconcileFundAndAccountSlices(
     ) {
       continue;
     }
+
+    const explicitTargets = new Set(f.explicitTargetAccountIds || []);
+    explicitTargetByFundId.set(f.id, explicitTargets);
 
     const net = Math.max(0, roundCurrency(f.inflow - f.outflow));
 
@@ -1759,7 +2018,7 @@ export function reconcileFundAndAccountSlices(
       continue;
     }
 
-    // Collect positive slices for existing accounts (or fallback)
+    // Collect positive slices for existing accounts (or fallback), putting explicit transfer targets first so Guarantee 2 preserves them
     const positiveSlices = Array.from(f.accounts.values())
       .filter((a) => a.amount > 0.005)
       .map((a) => ({
@@ -1767,7 +2026,12 @@ export function reconcileFundAndAccountSlices(
         accountName: a.accountName,
         amount: roundCurrency(a.amount),
       }))
-      .sort((a, b) => b.amount - a.amount);
+      .sort((a, b) => {
+        const aExplicit = explicitTargets.has(a.accountId);
+        const bExplicit = explicitTargets.has(b.accountId);
+        if (aExplicit !== bExplicit) return aExplicit ? -1 : 1;
+        return b.amount - a.amount;
+      });
 
     // Guarantee 2: Sum of positive account slices for a fund never exceeds its net balance
     const posSum = roundCurrency(
@@ -1881,7 +2145,15 @@ export function reconcileFundAndAccountSlices(
 
     const accSpilloverMap = spilloverCredits.get(acc.id);
 
-    for (const rf of reconciledFunds) {
+    // Shift non-explicitly-anchored funds out of this account first so explicitly transferred Goal Funds remain in their target bank
+    const fundsInAccOrdered = [...reconciledFunds].sort((a, b) => {
+      const aAnchored = Boolean(explicitTargetByFundId.get(a.id)?.has(acc.id));
+      const bAnchored = Boolean(explicitTargetByFundId.get(b.id)?.has(acc.id));
+      if (aAnchored !== bAnchored) return aAnchored ? 1 : -1;
+      return 0;
+    });
+
+    for (const rf of fundsInAccOrdered) {
       if (overflow <= 0.005) break;
       const sliceIdx = rf.accounts.findIndex((a) => a.accountId === acc.id);
       if (sliceIdx === -1) continue;
