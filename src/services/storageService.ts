@@ -1191,10 +1191,17 @@ export class FinanceStorageService {
   }
 
   static registerKnownYear(year: number, options?: { skipFirestoreWrite?: boolean }): void {
+    const intYear = Math.trunc(Number(year));
+    if (!Number.isInteger(intYear) || intYear < 2000 || intYear > 2100) {
+      return;
+    }
     const years = FinanceStorageService.getKnownYears();
-    if (!years.includes(year)) {
-      years.push(year);
+    if (!years.includes(intYear)) {
+      years.push(intYear);
       years.sort((a, b) => b - a); // descending
+      if (years.length > 20) {
+        years.length = 20;
+      }
       FinanceStorageService.cloudMemoryKnownYears = [...years];
       if (!FinanceStorageService.cloudMemoryActive) {
         localStorage.setItem(LOCAL_STORAGE_KEY_YEARS, JSON.stringify(years));
@@ -1217,8 +1224,19 @@ export class FinanceStorageService {
       try {
         const parsed = JSON.parse(raw) as number[];
         if (Array.isArray(parsed) && parsed.length > 0) {
-          FinanceStorageService.cloudMemoryKnownYears = [...parsed];
-          return parsed;
+          const validYears = Array.from(
+            new Set(
+              parsed
+                .map((y) => Math.trunc(Number(y)))
+                .filter((y) => Number.isInteger(y) && y >= 2000 && y <= 2100)
+            )
+          )
+            .sort((a, b) => b - a)
+            .slice(0, 20);
+          if (validYears.length > 0) {
+            FinanceStorageService.cloudMemoryKnownYears = [...validYears];
+            return validYears;
+          }
         }
       } catch (e) {
         console.error('Failed to parse known years', sanitizeErrorForLog(e));
@@ -1243,6 +1261,7 @@ export class FinanceStorageService {
     const accounts = Array.isArray(ledger.accounts) ? ledger.accounts : [];
     const fundSlices = new Map<string, Map<string, FundAccountSliceEntry>>();
     const fundNetMap = new Map<string, number>();
+    const fundExplicitTargets = new Map<string, string[]>();
 
     const getFundKey = (rawName?: string): string | null => {
       const trimmed = (rawName || '').trim();
@@ -1259,6 +1278,15 @@ export class FinanceStorageService {
         fundSlices.set(key, new Map());
       }
       return fundSlices.get(key)!;
+    };
+
+    const getExplicitTargets = (rawName?: string): string[] | undefined => {
+      const key = getFundKey(rawName);
+      if (!key) return undefined;
+      if (!fundExplicitTargets.has(key)) {
+        fundExplicitTargets.set(key, []);
+      }
+      return fundExplicitTargets.get(key)!;
     };
 
     const addFundNet = (rawName: string | undefined, delta: number) => {
@@ -1286,6 +1314,10 @@ export class FinanceStorageService {
         if (fMap && tx.toAccountId) {
           const toAccObj = accounts.find((a) => a.id === tx.toAccountId);
           const toAccName = toAccObj ? toAccObj.name : (tx.toAccountName || 'Account');
+          const explicitTargets = getExplicitTargets(tx.category);
+          if (explicitTargets && !explicitTargets.includes(tx.toAccountId)) {
+            explicitTargets.push(tx.toAccountId);
+          }
           applyFundSliceTransfer(
             fMap,
             getFundNet(tx.category),
@@ -1293,7 +1325,8 @@ export class FinanceStorageService {
             accName,
             tx.toAccountId,
             toAccName,
-            amt
+            amt,
+            explicitTargets
           );
         }
         continue;
@@ -1349,7 +1382,11 @@ export class FinanceStorageService {
             toMap.set(tx.accountId, cur);
           }
           if (Array.from(toMap.values()).some((s) => s.amount < 0)) {
-            normalizeFundAccountSlices(toMap, getFundNet(tx.toCategory));
+            normalizeFundAccountSlices(
+              toMap,
+              getFundNet(tx.toCategory),
+              getExplicitTargets(tx.toCategory)
+            );
           }
         }
         continue;
@@ -1381,7 +1418,7 @@ export class FinanceStorageService {
         cur.amount = roundCurrency(cur.amount + amt);
         fMap.set(tx.accountId, cur);
         if (Array.from(fMap.values()).some((s) => s.amount < 0)) {
-          normalizeFundAccountSlices(fMap, getFundNet(rawFund));
+          normalizeFundAccountSlices(fMap, getFundNet(rawFund), getExplicitTargets(rawFund));
         }
       }
     }
@@ -1492,21 +1529,43 @@ export class FinanceStorageService {
   }
 
   /**
-   * Sanitizes parsed JSON objects against prototype pollution (__proto__, constructor, prototype)
+   * Sanitizes parsed JSON objects against prototype pollution (__proto__, constructor, prototype),
+   * deep recursion stack overflow, and oversized array/string payloads.
    */
-  static sanitizeImportedJson<T>(input: any): T {
+  static sanitizeImportedJson<T>(input: any, depth: number = 0): T {
+    const MAX_JSON_DEPTH = 24;
+    const MAX_JSON_ARRAY_LENGTH = 10000;
+    const MAX_JSON_STRING_LENGTH = 50000;
+
+    if (depth > MAX_JSON_DEPTH) {
+      return null as unknown as T;
+    }
+    if (typeof input === 'string') {
+      return (input.length > MAX_JSON_STRING_LENGTH
+        ? input.slice(0, MAX_JSON_STRING_LENGTH)
+        : input) as unknown as T;
+    }
+    if (typeof input === 'number') {
+      return (Number.isFinite(input) ? input : 0) as unknown as T;
+    }
     if (input === null || typeof input !== 'object') {
       return input;
     }
     if (Array.isArray(input)) {
-      return input.map((item) => FinanceStorageService.sanitizeImportedJson(item)) as unknown as T;
+      const capped = input.length > MAX_JSON_ARRAY_LENGTH ? input.slice(0, MAX_JSON_ARRAY_LENGTH) : input;
+      return capped.map((item) => FinanceStorageService.sanitizeImportedJson(item, depth + 1)) as unknown as T;
     }
     const clean: Record<string, any> = {};
     for (const key of Object.keys(input)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      if (
+        !Object.prototype.hasOwnProperty.call(input, key) ||
+        key === '__proto__' ||
+        key === 'constructor' ||
+        key === 'prototype'
+      ) {
         continue;
       }
-      clean[key] = FinanceStorageService.sanitizeImportedJson(input[key]);
+      clean[key] = FinanceStorageService.sanitizeImportedJson(input[key], depth + 1);
     }
     return clean as T;
   }
@@ -1529,20 +1588,8 @@ export class FinanceStorageService {
     if (!Array.isArray(ledger.loans)) {
       ledger.loans = [];
     }
-    // Recompute running totals chronologically
-    let running = ledger.initialCapital || 0;
-    const sorted = [...ledger.transactions].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    sorted.forEach((tx) => {
-      if (tx.source === 'withdrawal') {
-        running = Math.max(0, Math.round((running - tx.amount) * 100) / 100);
-      } else if (tx.source === 'transfer' || tx.source === 'reallocation') {
-        // Transfers between savings accounts or virtual category reallocations do not change total overall capital
-      } else {
-        running = Math.round((running + tx.amount) * 100) / 100;
-      }
-      tx.runningTotalCapital = running;
-    });
-    ledger.transactions = sorted;
+    // Recompute running totals chronologically using canonical same-day ordering
+    FinanceStorageService.recalculateLedgerRunningTotals(ledger);
 
     FinanceStorageService.cloudMemoryLedger = JSON.parse(JSON.stringify(ledger));
     if (!isStarter) {
@@ -1637,19 +1684,7 @@ export class FinanceStorageService {
     };
 
     const recalculateRunningCapital = () => {
-      let runningTotal = ledger.initialCapital || 0;
-      const sorted = [...ledger.transactions].sort(
-        (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
-      );
-      sorted.forEach((tx) => {
-        if (tx.source === 'withdrawal') {
-          runningTotal = Math.max(0, runningTotal - tx.amount);
-        } else if (tx.source !== 'transfer' && tx.source !== 'reallocation') {
-          runningTotal = Math.max(0, runningTotal + tx.amount);
-        }
-        tx.runningTotalCapital = runningTotal;
-      });
-      ledger.transactions = sorted;
+      FinanceStorageService.recalculateLedgerRunningTotals(ledger);
     };
 
     let ledgerModified = false;
@@ -1904,9 +1939,7 @@ export class FinanceStorageService {
    */
   static recalculateLedgerRunningTotals(ledger: SavingsLedgerData): void {
     let runningTotal = ledger.initialCapital || 0;
-    const sorted = [...ledger.transactions].sort(
-      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
-    );
+    const sorted = sortLedgerTransactionsForAggregation(ledger.transactions);
     sorted.forEach((tx) => {
       if (tx.source === 'withdrawal') {
         runningTotal = Math.max(0, Math.round((runningTotal - tx.amount) * 100) / 100);
@@ -1931,6 +1964,9 @@ export class FinanceStorageService {
       const acc = accounts.find((a) => a.id === tx.accountId);
       if (acc) acc.balance = Math.max(0, Math.round((acc.balance - sign * tx.amount) * 100) / 100);
     } else if (tx.source === 'transfer') {
+      if (tx.accountId && tx.toAccountId && tx.accountId === tx.toAccountId) {
+        return;
+      }
       const fromAcc = accounts.find((a) => a.id === tx.accountId);
       const toAcc = accounts.find((a) => a.id === tx.toAccountId);
       if (fromAcc) fromAcc.balance = Math.max(0, Math.round((fromAcc.balance - sign * tx.amount) * 100) / 100);
@@ -2234,6 +2270,16 @@ export class FinanceStorageService {
         }
       });
 
+      if (Array.isArray(currentLedger.loans)) {
+        currentLedger.loans.forEach((ln) => {
+          (ln.payments || []).forEach((p) => {
+            if (p.accountId === accountId) {
+              p.accountName = newName;
+            }
+          });
+        });
+      }
+
       const currentBudget = FinanceStorageService.loadLocalBudget(activeYear);
       let budgetUpdated = false;
       currentBudget.entries.forEach((e) => {
@@ -2281,26 +2327,39 @@ export class FinanceStorageService {
       : currentLedger.accounts.find((a) => a.id !== accountId);
 
     if (targetAcc) {
-      currentLedger.transactions.forEach((tx) => {
-        if (tx.accountId === accountId) {
-          tx.accountId = targetAcc.id;
-          tx.accountName = targetAcc.name;
-        }
-        if (tx.toAccountId === accountId) {
-          tx.toAccountId = targetAcc.id;
-          tx.toAccountName = targetAcc.name;
-        }
-      });
+      currentLedger.transactions = currentLedger.transactions
+        .map((tx) => {
+          const updatedTx = { ...tx };
+          if (updatedTx.accountId === accountId) {
+            updatedTx.accountId = targetAcc.id;
+            updatedTx.accountName = targetAcc.name;
+          }
+          if (updatedTx.toAccountId === accountId) {
+            updatedTx.toAccountId = targetAcc.id;
+            updatedTx.toAccountName = targetAcc.name;
+          }
+          return updatedTx;
+        })
+        .filter(
+          (tx) =>
+            !(
+              tx.source === 'transfer' &&
+              tx.accountId &&
+              tx.toAccountId &&
+              tx.accountId === tx.toAccountId
+            )
+        );
       if (Array.isArray(currentLedger.loans)) {
         currentLedger.loans.forEach((ln) => {
           (ln.payments || []).forEach((p) => {
             if (p.accountId === accountId) {
               p.accountId = targetAcc.id;
+              p.accountName = targetAcc.name;
             }
           });
         });
       }
-      targetAcc.balance += deletingAcc.balance;
+      targetAcc.balance = roundCurrency((targetAcc.balance || 0) + (deletingAcc.balance || 0));
     }
 
     let updatedBudget: YearBudgetData | undefined;

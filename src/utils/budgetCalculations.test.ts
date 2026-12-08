@@ -7599,4 +7599,265 @@ describe('49. Source "From Balance" Validation & Physical Bank Transfer Edge Cas
       ['withdrawal', 'manual_deposit', 'transfer']
     );
   });
+
+  it('prunes collapsed self-transfers on account deletion, syncs loan payment accountName on rename/delete, orders same-day runningTotalCapital accurately, and scrubs non-finite JSON numbers', () => {
+    memoryStorage.clear();
+    const { ledger } = FinanceStorageService.startFreshBlankWorkspace(2026);
+    const bpiCheckId = ledger.accounts[0]!.id;
+
+    // 1. Add a second bank account (BPI Savings) and a third bank account (Maya)
+    const { newAccount: bpiSav } = FinanceStorageService.addSavingsAccount({
+      name: 'BPI Savings',
+      type: 'Traditional Bank (Savings/Checking)',
+      balance: 0,
+      color: '#dc2626',
+      apy: 0.5,
+    });
+    const { newAccount: mayaAcc } = FinanceStorageService.addSavingsAccount({
+      name: 'Maya Savings',
+      type: 'Digital Bank (High-Yield)',
+      balance: 0,
+      color: '#10b981',
+      apy: 5.0,
+    });
+
+    // 2. Record a same-day withdrawal and deposit where withdrawal appears first in raw array without manual timestamp
+    const customLedger = FinanceStorageService.loadLocalSavingsLedger();
+    customLedger.initialCapital = 0;
+    customLedger.accounts[0]!.balance = 3000;
+    customLedger.transactions = [
+      {
+        id: 'tx-legacy-withdraw',
+        date: '2026-12-07',
+        year: 2026,
+        period: 'Dec',
+        amount: 2000,
+        accountId: bpiCheckId,
+        accountName: customLedger.accounts[0]!.name,
+        source: 'withdrawal',
+        category: 'General Fund',
+        note: 'Same-day withdrawal',
+      },
+      {
+        id: 'tx-legacy-deposit',
+        date: '2026-12-07',
+        year: 2026,
+        period: 'Dec',
+        amount: 5000,
+        accountId: bpiCheckId,
+        accountName: customLedger.accounts[0]!.name,
+        source: 'manual_deposit',
+        category: 'General Fund',
+        note: 'Same-day deposit',
+      },
+      {
+        id: 'tx-transfer-to-sav',
+        date: '2026-12-07',
+        year: 2026,
+        period: 'Dec',
+        amount: 1000,
+        accountId: bpiCheckId,
+        accountName: customLedger.accounts[0]!.name,
+        toAccountId: bpiSav.id,
+        toAccountName: bpiSav.name,
+        source: 'transfer',
+        category: 'General Fund',
+        note: 'Transfer to BPI Savings',
+      },
+    ];
+    customLedger.loans = [
+      {
+        id: 'loan-test-1',
+        name: 'Auto Loan',
+        direction: 'borrowed',
+        category: 'Vehicle / Auto Loan',
+        principalAmount: 100000,
+        totalContractAmount: 100000,
+        installmentAmount: 5000,
+        totalInstallments: 20,
+        initialPaidAmount: 0,
+        initialInstallmentsPaid: 0,
+        startDate: '2026-01-01',
+        frequency: 'monthly',
+        status: 'active',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        payments: [
+          {
+            id: 'lpay-1',
+            loanId: 'loan-test-1',
+            date: '2026-12-07',
+            year: 2026,
+            period: 'Dec',
+            amount: 5000,
+            source: 'manual_payment',
+            accountId: bpiSav.id,
+            accountName: 'BPI Savings',
+            note: 'Dec installment',
+          },
+        ],
+      },
+    ];
+
+    FinanceStorageService.saveLocalSavingsLedger(customLedger);
+    const savedLedger = FinanceStorageService.loadLocalSavingsLedger();
+
+    // Same-day deposit (5,000) sorts before un-timestamped same-day withdrawal (2,000), so final runningTotalCapital is 3,000 (not 5,000!)
+    const lastTx = savedLedger.transactions[savedLedger.transactions.length - 1]!;
+    assert.equal(lastTx.runningTotalCapital, 3000);
+
+    // 3. Rename BPI Savings -> BPI High-Yield and verify loan payment accountName updates
+    const { ledger: afterRename } = FinanceStorageService.updateSavingsAccount(bpiSav.id, {
+      name: 'BPI High-Yield',
+    });
+    assert.equal(afterRename.loans?.[0]?.payments[0]?.accountName, 'BPI High-Yield');
+
+    // 4. Delete BPI High-Yield and reassign to BPI Check (the counterparty of tx-transfer-to-sav)
+    const delRes = FinanceStorageService.deleteSavingsAccount(bpiSav.id, bpiCheckId);
+    assert.equal(delRes.deleted, true);
+    // Collapsed self-transfer (bpiCheckId -> bpiCheckId) is automatically pruned
+    assert.equal(
+      delRes.ledger.transactions.some((t) => t.id === 'tx-transfer-to-sav'),
+      false
+    );
+    // Loan payment accountId and accountName are reassigned to BPI Check
+    assert.equal(delRes.ledger.loans?.[0]?.payments[0]?.accountId, bpiCheckId);
+    assert.equal(
+      delRes.ledger.loans?.[0]?.payments[0]?.accountName,
+      delRes.ledger.accounts.find((a) => a.id === bpiCheckId)?.name
+    );
+    assert.ok(delRes.ledger.accounts.some((a) => a.id === mayaAcc.id));
+
+    // 5. Verify sanitizeImportedJson scrubs non-finite numbers (NaN, Infinity) to 0
+    const sanitized = FinanceStorageService.sanitizeImportedJson<Record<string, number>>({
+      validAmount: 2500.5,
+      nanAmount: Number.NaN,
+      infAmount: Number.POSITIVE_INFINITY,
+    });
+    assert.equal(sanitized.validAmount, 2500.5);
+    assert.equal(sanitized.nanAmount, 0);
+    assert.equal(sanitized.infAmount, 0);
+  });
+
+  it('preserves explicit transfer destination anchoring in healLegacyLedgerTransactions and enforces per-account slice caps on reallocation', () => {
+    const probeLedger = FinanceStorageService.loadLocalSavingsLedger();
+    const accA = 'acc-bpi-check';
+    const accB = 'acc-seabank';
+    const accC = 'acc-gotyme';
+    probeLedger.accounts = [
+      {
+        id: accA,
+        name: 'BPI Check',
+        type: 'Traditional Bank (Savings / Checking)',
+        balance: 0,
+        color: '#2563eb',
+      },
+      {
+        id: accB,
+        name: 'SeaBank',
+        type: 'Digital Bank (High-Yield)',
+        balance: 5000,
+        color: '#f97316',
+      },
+      {
+        id: accC,
+        name: 'GoTyme',
+        type: 'Digital Bank (High-Yield)',
+        balance: 0,
+        color: '#06b6d4',
+      },
+    ];
+
+    // Out-of-order scenario:
+    // 1. User recorded a categorized transfer of Emergency Fund from BPI Check -> SeaBank on 2026-12-01
+    // 2. Later recorded the Emergency Fund inflow on BPI Check dated 2026-12-05
+    // 3. Recorded a reallocation from Emergency Fund -> Vacation Fund on 2026-12-08 with stale accountId = GoTyme (0 slice)
+    probeLedger.transactions = [
+      {
+        id: 'tx-early-transfer',
+        date: '2026-12-01',
+        year: 2026,
+        period: 'Dec',
+        amount: 5000,
+        accountId: accA,
+        accountName: 'BPI Check',
+        toAccountId: accB,
+        toAccountName: 'SeaBank',
+        source: 'transfer',
+        category: 'Emergency Fund',
+        note: 'Transfer Emergency Fund to SeaBank',
+      },
+      {
+        id: 'tx-late-inflow',
+        date: '2026-12-05',
+        year: 2026,
+        period: 'Dec',
+        amount: 5000,
+        accountId: accA,
+        accountName: 'BPI Check',
+        source: 'manual_deposit',
+        category: 'Emergency Fund',
+        note: 'Direct Deposit: Emergency Fund',
+      },
+      {
+        id: 'tx-stale-realloc',
+        date: '2026-12-08',
+        year: 2026,
+        period: 'Dec',
+        amount: 2000,
+        accountId: accC,
+        accountName: 'GoTyme',
+        source: 'reallocation',
+        category: 'Emergency Fund',
+        toCategory: 'Vacation Fund',
+        note: 'Reallocate to Vacation Fund',
+      },
+    ];
+
+    const migrated = FinanceStorageService.healLegacyLedgerTransactions(probeLedger);
+    assert.equal(migrated, true);
+    // Because explicitTargetAccountIds preserves SeaBank as the transfer destination after tx-late-inflow normalizes the slice,
+    // healLegacyLedgerTransactions heals tx-stale-realloc's accountId to SeaBank (accB), not BPI Check!
+    const healedRealloc = probeLedger.transactions.find((t) => t.id === 'tx-stale-realloc');
+    assert.equal(healedRealloc?.accountId, accB);
+    assert.equal(healedRealloc?.accountName, 'SeaBank');
+
+    // Verify per-account reallocation source validation blocks reallocating more than the holding account's slice
+    const categoryFunds = [
+      {
+        name: 'Emergency Fund',
+        currentBalance: 5000,
+        accounts: [
+          { accountId: accB, accountName: 'SeaBank', amount: 3000 },
+          { accountId: accA, accountName: 'BPI Check', amount: 2000 },
+        ],
+      },
+    ];
+    const unallocatedFund = {
+      name: 'General Reserves / Starting Capital',
+      currentBalance: 0,
+      accounts: [],
+    };
+    // Resolves to SeaBank (largest holder = 3,000) when preferredAccountId (accC) holds 0
+    const resolved = resolveReallocateFundAccountAndAmount(
+      'Emergency Fund',
+      categoryFunds,
+      unallocatedFund,
+      accC
+    );
+    assert.equal(resolved.accountId, accB);
+    assert.equal(resolved.amountStr, '3000');
+
+    // Trying to reallocate 4,000 from SeaBank (which only holds 3,000 of Emergency Fund, even though total fund is 5,000) is rejected
+    const overSliceValidation = validateSourceFromBalance(
+      4000,
+      { id: accB, balance: 5000 },
+      'Emergency Fund',
+      categoryFunds,
+      unallocatedFund
+    );
+    assert.equal(overSliceValidation.isValidAmount, false);
+    assert.equal(overSliceValidation.exceedsFundInAccount, true);
+  });
 });
+
