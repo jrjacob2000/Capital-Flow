@@ -79,7 +79,7 @@ const UI_SESSION_STATE_KEY = 'capitalflow_ui_session_v1';
 export interface UiSessionState {
   currentYear: number;
   frequency: EntryFrequency;
-  activeTab: 'dashboard' | 'budget' | 'savings' | 'loans' | 'drive' | 'help';
+  activeTab: 'dashboard' | 'budget' | 'savings' | 'loans' | 'reports' | 'drive' | 'help';
 }
 
 interface FastBootSnapshot {
@@ -173,7 +173,7 @@ export class FinanceStorageService {
         const raw = localStorage.getItem(UI_SESSION_STATE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<UiSessionState>;
-          const validTabs = new Set(['dashboard', 'budget', 'savings', 'loans', 'drive', 'help']);
+          const validTabs = new Set(['dashboard', 'budget', 'savings', 'loans', 'reports', 'drive', 'help']);
           return {
             currentYear:
               typeof parsed.currentYear === 'number' && parsed.currentYear >= 2000 && parsed.currentYear <= 2100

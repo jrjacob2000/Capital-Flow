@@ -50,6 +50,7 @@ import { DashboardView } from './components/DashboardView';
 import { BudgetEntryView } from './components/BudgetEntryView';
 import { SavingsLedgerView } from './components/SavingsLedgerView';
 import { LoansView } from './components/LoansView';
+import { ReportsView } from './components/ReportsView';
 import { DriveFilesManagerView } from './components/DriveFilesManagerView';
 import { HelpGuideView } from './components/HelpGuideView';
 import { ConfirmationModal } from './components/ConfirmationModal';
@@ -84,7 +85,7 @@ export default function App() {
   const [currentYear, setCurrentYear] = useState<number>(() => initialUiSession?.currentYear || 2026);
   const [availableYears, setAvailableYears] = useState<number[]>(() => FinanceStorageService.getKnownYears());
   const [frequency, setFrequency] = useState<EntryFrequency>(() => initialUiSession?.frequency || 'monthly');
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'budget' | 'savings' | 'loans' | 'drive' | 'help'>(
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'budget' | 'savings' | 'loans' | 'reports' | 'drive' | 'help'>(
     () => initialUiSession?.activeTab || 'dashboard'
   );
 
@@ -2790,6 +2791,18 @@ export default function App() {
             onDeleteLoanPayment={handleDeleteLoanPayment}
             onLinkLoanToTemplate={handleLinkLoanToTemplate}
             currencySymbol="₱"
+          />
+        )}
+
+        {activeTab === 'reports' && (
+          <ReportsView
+            budget={budget}
+            ledger={ledger}
+            availableYears={availableYears}
+            frequency={frequency}
+            currencySymbol="₱"
+            onNavigateToBudget={() => setActiveTab('budget')}
+            onNavigateToSavings={() => setActiveTab('savings')}
           />
         )}
 

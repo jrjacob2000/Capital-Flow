@@ -5,7 +5,9 @@ import {
   EntryType,
   LoanRecord,
   PaymentMethod,
+  SavingsLedgerData,
   TemplateBudgetVisibility,
+  YearBudgetData,
 } from '../types/finance';
 import {
   BIWEEKLY_PERIODS,
@@ -2314,4 +2316,830 @@ export function validateSourceFromBalance<T extends ReallocateFundSummaryLike>(
     isValidAmount,
   };
 }
+
+export type ExpenseReportTimeframe = 'year' | 'period' | 'all_time' | 'custom';
+export type ExpenseReportSourceFilter = 'all' | 'budget' | 'withdrawal';
+export type UnifiedExpenseSourceType =
+  | 'budget_expense'
+  | 'budget_loan'
+  | 'bank_withdrawal'
+  | 'bank_loan';
+
+export interface UnifiedExpenseItem {
+  id: string;
+  parentId: string;
+  date: string; // YYYY-MM-DD
+  year: number;
+  monthIndex: number; // 0-11
+  monthKey: string; // YYYY-MM
+  period: string;
+  title: string;
+  category: string;
+  accountKey: string;
+  accountLabel: string;
+  accountType: 'bank_account' | 'budget_channel';
+  accountColor: string;
+  sourceGroup: 'budget' | 'withdrawal';
+  sourceType: UnifiedExpenseSourceType;
+  status: 'Paid' | 'Pending' | 'Scheduled';
+  amount: number;
+  note: string;
+}
+
+export interface ExpenseAccountSummary {
+  key: string;
+  label: string;
+  type: 'bank_account' | 'budget_channel';
+  color: string;
+  amount: number;
+  count: number;
+  sharePct: number;
+}
+
+export interface ExpenseCategorySummary {
+  name: string;
+  amount: number;
+  count: number;
+  sharePct: number;
+  budgetAmount: number;
+  withdrawalAmount: number;
+}
+
+export interface ExpenseItemRanking {
+  rank: number;
+  key: string;
+  name: string;
+  amount: number;
+  count: number;
+  averageAmount: number;
+  sharePct: number;
+  categories: string[];
+  accounts: string[];
+  lastDate: string;
+  budgetAmount: number;
+  withdrawalAmount: number;
+}
+
+export interface RankedSingleExpense {
+  rank: number;
+  id: string;
+  date: string;
+  period: string;
+  title: string;
+  category: string;
+  accounts: string[];
+  sourceGroup: 'budget' | 'withdrawal';
+  sourceType: UnifiedExpenseSourceType;
+  status: 'Paid' | 'Pending' | 'Scheduled';
+  amount: number;
+  sharePct: number;
+  note: string;
+}
+
+export interface ExpenseMonthlyTrendPoint {
+  key: string; // YYYY-MM
+  label: string; // e.g. "Jan" or "Jan 26"
+  budgetAmount: number;
+  withdrawalAmount: number;
+  total: number;
+}
+
+export interface OverallExpenseReportOptions {
+  selectedYear: number;
+  frequency: EntryFrequency;
+  timeframe: ExpenseReportTimeframe;
+  selectedPeriod?: string;
+  startDate?: string;
+  endDate?: string;
+  sourceFilter?: ExpenseReportSourceFilter;
+  accountKeyFilter?: string;
+  categoryFilter?: string;
+  itemKeyFilter?: string;
+  searchQuery?: string;
+  includePendingBudget?: boolean;
+}
+
+export interface OverallExpenseReport {
+  items: UnifiedExpenseItem[];
+  totalExpenses: number;
+  budgetExpensesTotal: number;
+  bankWithdrawalsTotal: number;
+  loanExpensesTotal: number;
+  budgetSharePct: number;
+  withdrawalSharePct: number;
+  transactionCount: number;
+  activeMonthCount: number;
+  monthlyAverage: number;
+  topAccount: ExpenseAccountSummary | null;
+  topCategory: ExpenseCategorySummary | null;
+  topExpenseItem: ExpenseItemRanking | null;
+  byItem: ExpenseItemRanking[];
+  singleExpensesRanked: RankedSingleExpense[];
+  byAccount: ExpenseAccountSummary[];
+  byCategory: ExpenseCategorySummary[];
+  monthlyTrend: ExpenseMonthlyTrendPoint[];
+  availableAccounts: {
+    key: string;
+    label: string;
+    type: 'bank_account' | 'budget_channel';
+    color: string;
+  }[];
+  availableCategories: string[];
+}
+
+const REPORT_MONTH_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+const BUDGET_CHANNEL_COLORS: Record<string, string> = {
+  Cash: '#10b981',
+  'Credit Card': '#6366f1',
+  'GCash Transfer': '#0ea5e9',
+  'Kath Account': '#ec4899',
+  'Checking Account': '#3b82f6',
+  'Bank Transfer': '#f59e0b',
+  Other: '#64748b',
+};
+
+function resolveMonthIndexFromPeriodOrDate(dateStr?: string, periodStr?: string): number {
+  if (dateStr && /^\d{4}-\d{2}/.test(dateStr)) {
+    const m = parseInt(dateStr.slice(5, 7), 10);
+    if (!isNaN(m) && m >= 1 && m <= 12) return m - 1;
+  }
+  const cleanPeriod = (periodStr || '').replace(/-P[12]$/i, '').trim().toLowerCase();
+  const idx = REPORT_MONTH_SHORT.findIndex((m) => m.toLowerCase() === cleanPeriod);
+  return idx >= 0 ? idx : 0;
+}
+
+function normalizeIsoDate(dateStr: string | undefined, year: number, monthIndex: number): string {
+  if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
+    return dateStr.trim();
+  }
+  const mm = String(monthIndex + 1).padStart(2, '0');
+  return `${year}-${mm}-01`;
+}
+
+/**
+ * Builds a unified Overall Expense Report combining:
+ * 1. Budget Sheet expenses (split cleanly by paymentBreakdown / paymentMethod), AND
+ * 2. Bank Account & Goal Fund withdrawals (including bank-deducted loan payments).
+ * Excludes internal transfers, fund reallocations, and savings deposits (`budget_sync`)
+ * to prevent double-counting.
+ */
+export function buildOverallExpenseReport(
+  budgets: YearBudgetData[],
+  ledger: SavingsLedgerData,
+  options: OverallExpenseReportOptions
+): OverallExpenseReport {
+  const {
+    selectedYear,
+    frequency,
+    timeframe,
+    selectedPeriod,
+    startDate,
+    endDate,
+    sourceFilter = 'all',
+    accountKeyFilter = 'all',
+    categoryFilter = 'all',
+    itemKeyFilter = 'all',
+    searchQuery = '',
+    includePendingBudget = false,
+  } = options;
+
+  const isBiWeeklyPeriod = (p: string) => /-P[12]$/i.test(p || '');
+  const accountsById = new Map(
+    (ledger.accounts || []).map((a) => [a.id, a])
+  );
+  const loanWithdrawalTxIds = new Set<string>();
+  for (const loan of ledger.loans || []) {
+    for (const pay of loan.payments || []) {
+      if (pay.ledgerTransactionId) {
+        loanWithdrawalTxIds.add(pay.ledgerTransactionId);
+      }
+    }
+  }
+
+  const rawItems: UnifiedExpenseItem[] = [];
+
+  // 1. Budget Sheet Expenses
+  const budgetsToScan =
+    timeframe === 'year' || timeframe === 'period'
+      ? budgets.filter((b) => b.year === selectedYear)
+      : budgets;
+
+  for (const b of budgetsToScan) {
+    const entries = Array.isArray(b.entries) ? b.entries : [];
+    const modeEntries = entries.filter((e) =>
+      frequency === 'bi-weekly' ? isBiWeeklyPeriod(e.period) : !isBiWeeklyPeriod(e.period)
+    );
+    const activeEntries = modeEntries.length > 0 ? modeEntries : entries;
+
+    for (const entry of activeEntries) {
+      if (entry.type !== 'expense') continue;
+      const status: 'Paid' | 'Pending' | 'Scheduled' =
+        entry.status === 'Pending' || entry.status === 'Scheduled' ? entry.status : 'Paid';
+      if (!includePendingBudget && status !== 'Paid') continue;
+
+      const effectiveAmount = roundCurrency(
+        status === 'Paid'
+          ? entry.actualCost !== undefined
+            ? entry.actualCost
+            : entry.amount || 0
+          : entry.actualCost !== undefined && entry.actualCost > 0
+          ? entry.actualCost
+          : entry.estimatedCost !== undefined
+          ? entry.estimatedCost
+          : entry.amount || 0
+      );
+      if (effectiveAmount <= 0) continue;
+
+      const monthIdx = resolveMonthIndexFromPeriodOrDate(entry.date, entry.period);
+      const entryYear =
+        entry.date && /^\d{4}-/.test(entry.date)
+          ? parseInt(entry.date.slice(0, 4), 10) || entry.year || b.year
+          : entry.year || b.year;
+      const isoDate = normalizeIsoDate(entry.date, entryYear, monthIdx);
+      const monthKey = `${entryYear}-${String(monthIdx + 1).padStart(2, '0')}`;
+      const category = (entry.category || 'Uncategorized').trim() || 'Uncategorized';
+      const title =
+        (entry.item || '').trim() ||
+        (entry.description || '').trim() ||
+        category;
+      const note =
+        (entry.reference || '').trim() ||
+        (entry.description && entry.description.trim() !== title ? entry.description.trim() : '');
+      const sourceType: UnifiedExpenseSourceType = entry.loanId ? 'budget_loan' : 'budget_expense';
+
+      // Expand split paymentBreakdown cleanly so channel totals sum to effectiveAmount
+      const pb = entry.paymentBreakdown;
+      const splitChannels: { label: string; amount: number }[] = [];
+      if (pb) {
+        if ((pb.cash || 0) > 0) splitChannels.push({ label: 'Cash', amount: pb.cash! });
+        if ((pb.creditCard || 0) > 0)
+          splitChannels.push({ label: 'Credit Card', amount: pb.creditCard! });
+        if ((pb.gcashTransfer || 0) > 0)
+          splitChannels.push({ label: 'GCash Transfer', amount: pb.gcashTransfer! });
+        if ((pb.kathAccount || 0) > 0)
+          splitChannels.push({ label: 'Kath Account', amount: pb.kathAccount! });
+        if ((pb.checkAccount || 0) > 0)
+          splitChannels.push({ label: 'Checking Account', amount: pb.checkAccount! });
+        if ((pb.bankTransfer || 0) > 0)
+          splitChannels.push({ label: 'Bank Transfer', amount: pb.bankTransfer! });
+      }
+
+      if (splitChannels.length > 0) {
+        const splitSum = roundCurrency(
+          splitChannels.reduce((s, c) => roundCurrency(s + c.amount), 0)
+        );
+        const scale = splitSum > effectiveAmount + 0.005 ? effectiveAmount / splitSum : 1;
+        let allocated = 0;
+
+        splitChannels.forEach((sc, idx) => {
+          const isLast = idx === splitChannels.length - 1;
+          const partAmt =
+            scale < 1
+              ? isLast
+                ? roundCurrency(effectiveAmount - allocated)
+                : roundCurrency(sc.amount * scale)
+              : roundCurrency(sc.amount);
+          allocated = roundCurrency(allocated + partAmt);
+          if (partAmt <= 0) return;
+
+          rawItems.push({
+            id: `budget:${entry.id}:${idx}`,
+            parentId: `budget:${entry.id}`,
+            date: isoDate,
+            year: entryYear,
+            monthIndex: monthIdx,
+            monthKey,
+            period: entry.period || REPORT_MONTH_SHORT[monthIdx] || 'Jan',
+            title,
+            category,
+            accountKey: `channel:${sc.label}`,
+            accountLabel: sc.label,
+            accountType: 'budget_channel',
+            accountColor: BUDGET_CHANNEL_COLORS[sc.label] || '#64748b',
+            sourceGroup: 'budget',
+            sourceType,
+            status,
+            amount: partAmt,
+            note,
+          });
+        });
+
+        const remainder = roundCurrency(effectiveAmount - allocated);
+        if (remainder > 0.005) {
+          const fallbackChannel = (entry.paymentMethod || 'Cash').trim() || 'Cash';
+          rawItems.push({
+            id: `budget:${entry.id}:rem`,
+            parentId: `budget:${entry.id}`,
+            date: isoDate,
+            year: entryYear,
+            monthIndex: monthIdx,
+            monthKey,
+            period: entry.period || REPORT_MONTH_SHORT[monthIdx] || 'Jan',
+            title,
+            category,
+            accountKey: `channel:${fallbackChannel}`,
+            accountLabel: fallbackChannel,
+            accountType: 'budget_channel',
+            accountColor: BUDGET_CHANNEL_COLORS[fallbackChannel] || '#64748b',
+            sourceGroup: 'budget',
+            sourceType,
+            status,
+            amount: remainder,
+            note,
+          });
+        }
+      } else {
+        const channelLabel = (entry.paymentMethod || 'Cash').trim() || 'Cash';
+        rawItems.push({
+          id: `budget:${entry.id}`,
+          parentId: `budget:${entry.id}`,
+          date: isoDate,
+          year: entryYear,
+          monthIndex: monthIdx,
+          monthKey,
+          period: entry.period || REPORT_MONTH_SHORT[monthIdx] || 'Jan',
+          title,
+          category,
+          accountKey: `channel:${channelLabel}`,
+          accountLabel: channelLabel,
+          accountType: 'budget_channel',
+          accountColor: BUDGET_CHANNEL_COLORS[channelLabel] || '#64748b',
+          sourceGroup: 'budget',
+          sourceType,
+          status,
+          amount: effectiveAmount,
+          note,
+        });
+      }
+    }
+  }
+
+  // 2. Bank Account & Goal Fund Withdrawals (strictly source === 'withdrawal')
+  for (const tx of ledger.transactions || []) {
+    if (tx.source !== 'withdrawal') continue;
+    const amt = roundCurrency(tx.amount || 0);
+    if (amt <= 0) continue;
+
+    const monthIdx = resolveMonthIndexFromPeriodOrDate(tx.date, tx.period);
+    const txYear =
+      tx.date && /^\d{4}-/.test(tx.date)
+        ? parseInt(tx.date.slice(0, 4), 10) || tx.year || selectedYear
+        : tx.year || selectedYear;
+    const isoDate = normalizeIsoDate(tx.date, txYear, monthIdx);
+    const monthKey = `${txYear}-${String(monthIdx + 1).padStart(2, '0')}`;
+    const matchedAcc = tx.accountId ? accountsById.get(tx.accountId) : undefined;
+    const accountLabel =
+      (matchedAcc?.name || tx.accountName || 'Bank Account').trim() || 'Bank Account';
+    const accountKey = `bank:${matchedAcc?.id || tx.accountId || accountLabel.toLowerCase()}`;
+    const rawAccColor = typeof matchedAcc?.color === 'string' ? matchedAcc.color.trim() : '';
+    const accountColor = /^#[0-9a-fA-F]{3,8}$/.test(rawAccColor) ? rawAccColor : '#f43f5e';
+
+    const rawCat = (tx.category || '').trim();
+    const isUnallocCat =
+      !rawCat ||
+      rawCat.toLowerCase() === 'general reserves / starting capital' ||
+      rawCat.toLowerCase() === 'general unallocated withdrawal';
+    const category = isUnallocCat ? 'Unallocated Withdrawal' : rawCat;
+    const cleanNote = (tx.note || '').replace(/^Withdrawal:\s*/i, '').trim();
+    const title = cleanNote || category;
+    const isLoanWithdrawal = loanWithdrawalTxIds.has(tx.id);
+
+    rawItems.push({
+      id: `ledger:${tx.id}`,
+      parentId: `ledger:${tx.id}`,
+      date: isoDate,
+      year: txYear,
+      monthIndex: monthIdx,
+      monthKey,
+      period: tx.period || REPORT_MONTH_SHORT[monthIdx] || 'Jan',
+      title,
+      category,
+      accountKey,
+      accountLabel,
+      accountType: 'bank_account',
+      accountColor,
+      sourceGroup: 'withdrawal',
+      sourceType: isLoanWithdrawal ? 'bank_loan' : 'bank_withdrawal',
+      status: 'Paid',
+      amount: amt,
+      note: cleanNote && cleanNote !== title ? cleanNote : '',
+    });
+  }
+
+  // 3. Apply Timeframe Filter
+  const normalizedSelectedMonth = (selectedPeriod || '').replace(/-P[12]$/i, '').trim().toLowerCase();
+  const isSelectedPeriodBiWeekly = isBiWeeklyPeriod(selectedPeriod || '');
+  const selectedPeriodLower = (selectedPeriod || '').trim().toLowerCase();
+
+  const normalizedStartDate =
+    startDate && endDate && startDate > endDate ? endDate : startDate;
+  const normalizedEndDate =
+    startDate && endDate && startDate > endDate ? startDate : endDate;
+
+  const timeframeItems = rawItems.filter((item) => {
+    if (timeframe === 'year') {
+      return item.year === selectedYear;
+    }
+    if (timeframe === 'period') {
+      if (item.year !== selectedYear) return false;
+      if (!selectedPeriodLower) return true;
+      if (item.sourceGroup === 'budget' && isSelectedPeriodBiWeekly) {
+        return item.period.trim().toLowerCase() === selectedPeriodLower;
+      }
+      if (item.sourceGroup === 'withdrawal' && isSelectedPeriodBiWeekly) {
+        if (isBiWeeklyPeriod(item.period)) {
+          return item.period.trim().toLowerCase() === selectedPeriodLower;
+        }
+        const itemMonthShort = (REPORT_MONTH_SHORT[item.monthIndex] || '').toLowerCase();
+        if (itemMonthShort !== normalizedSelectedMonth) return false;
+        const day = parseInt(item.date.slice(8, 10), 10) || 1;
+        const isP2 = selectedPeriodLower.endsWith('-p2');
+        return isP2 ? day > 15 : day <= 15;
+      }
+      const itemMonthShort = (REPORT_MONTH_SHORT[item.monthIndex] || '').toLowerCase();
+      return (
+        item.period.replace(/-P[12]$/i, '').trim().toLowerCase() === normalizedSelectedMonth ||
+        itemMonthShort === normalizedSelectedMonth
+      );
+    }
+    if (timeframe === 'custom') {
+      if (normalizedStartDate && item.date < normalizedStartDate) return false;
+      if (normalizedEndDate && item.date > normalizedEndDate) return false;
+      return true;
+    }
+    return true; // all_time
+  });
+
+  // Collect available dropdown options within the timeframe
+  const accountOptionsMap = new Map<
+    string,
+    { key: string; label: string; type: 'bank_account' | 'budget_channel'; color: string }
+  >();
+  const categoryOptionsSet = new Set<string>();
+  for (const item of timeframeItems) {
+    if (!accountOptionsMap.has(item.accountKey)) {
+      accountOptionsMap.set(item.accountKey, {
+        key: item.accountKey,
+        label: item.accountLabel,
+        type: item.accountType,
+        color: item.accountColor,
+      });
+    }
+    categoryOptionsSet.add(item.category);
+  }
+
+  // 4. Apply Source, Account/Channel, Category, Item, and Search Filters
+  const q = searchQuery.trim().toLowerCase();
+  const normalizedItemFilter = itemKeyFilter.trim().toLowerCase();
+  const filteredItems = timeframeItems
+    .filter((item) => {
+      if (sourceFilter === 'budget' && item.sourceGroup !== 'budget') return false;
+      if (sourceFilter === 'withdrawal' && item.sourceGroup !== 'withdrawal') return false;
+      if (accountKeyFilter !== 'all' && item.accountKey !== accountKeyFilter) return false;
+      if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
+      if (normalizedItemFilter !== 'all' && item.title.trim().toLowerCase() !== normalizedItemFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${item.title} ${item.category} ${item.accountLabel} ${item.note} ${item.period} ${item.date}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const dateCmp = b.date.localeCompare(a.date);
+      if (dateCmp !== 0) return dateCmp;
+      return b.amount - a.amount;
+    });
+
+  // 5. Aggregate KPIs, Account Breakdown, Category Breakdown, Expense Item Ranking, Monthly Trend
+  let totalExpenses = 0;
+  let budgetExpensesTotal = 0;
+  let bankWithdrawalsTotal = 0;
+  let loanExpensesTotal = 0;
+  const activeMonths = new Set<string>();
+
+  const accountAggMap = new Map<string, ExpenseAccountSummary>();
+  const categoryAggMap = new Map<
+    string,
+    {
+      name: string;
+      amount: number;
+      parentIds: Set<string>;
+      budgetAmount: number;
+      withdrawalAmount: number;
+    }
+  >();
+  const trendMap = new Map<string, ExpenseMonthlyTrendPoint>();
+  const singleExpenseMap = new Map<
+    string,
+    {
+      id: string;
+      date: string;
+      period: string;
+      title: string;
+      category: string;
+      accounts: Set<string>;
+      sourceGroup: 'budget' | 'withdrawal';
+      sourceType: UnifiedExpenseSourceType;
+      status: 'Paid' | 'Pending' | 'Scheduled';
+      amount: number;
+      note: string;
+    }
+  >();
+  const itemAggMap = new Map<
+    string,
+    {
+      key: string;
+      name: string;
+      amount: number;
+      parentIds: Set<string>;
+      categories: Set<string>;
+      accounts: Set<string>;
+      lastDate: string;
+      budgetAmount: number;
+      withdrawalAmount: number;
+    }
+  >();
+
+  if (timeframe === 'year') {
+    for (let m = 0; m < 12; m++) {
+      const key = `${selectedYear}-${String(m + 1).padStart(2, '0')}`;
+      trendMap.set(key, {
+        key,
+        label: REPORT_MONTH_SHORT[m],
+        budgetAmount: 0,
+        withdrawalAmount: 0,
+        total: 0,
+      });
+    }
+  }
+
+  for (const item of filteredItems) {
+    totalExpenses = roundCurrency(totalExpenses + item.amount);
+    if (item.sourceGroup === 'budget') {
+      budgetExpensesTotal = roundCurrency(budgetExpensesTotal + item.amount);
+    } else {
+      bankWithdrawalsTotal = roundCurrency(bankWithdrawalsTotal + item.amount);
+    }
+    if (item.sourceType === 'budget_loan' || item.sourceType === 'bank_loan') {
+      loanExpensesTotal = roundCurrency(loanExpensesTotal + item.amount);
+    }
+    activeMonths.add(item.monthKey);
+
+    const accEntry = accountAggMap.get(item.accountKey) || {
+      key: item.accountKey,
+      label: item.accountLabel,
+      type: item.accountType,
+      color: item.accountColor,
+      amount: 0,
+      count: 0,
+      sharePct: 0,
+    };
+    accEntry.amount = roundCurrency(accEntry.amount + item.amount);
+    accEntry.count += 1;
+    accountAggMap.set(item.accountKey, accEntry);
+
+    const catEntry = categoryAggMap.get(item.category) || {
+      name: item.category,
+      amount: 0,
+      parentIds: new Set<string>(),
+      budgetAmount: 0,
+      withdrawalAmount: 0,
+    };
+    catEntry.amount = roundCurrency(catEntry.amount + item.amount);
+    catEntry.parentIds.add(item.parentId);
+    if (item.sourceGroup === 'budget') {
+      catEntry.budgetAmount = roundCurrency(catEntry.budgetAmount + item.amount);
+    } else {
+      catEntry.withdrawalAmount = roundCurrency(catEntry.withdrawalAmount + item.amount);
+    }
+    categoryAggMap.set(item.category, catEntry);
+
+    // Merge split-payment parts of the same entry into 1 single expense
+    const single = singleExpenseMap.get(item.parentId) || {
+      id: item.parentId,
+      date: item.date,
+      period: item.period,
+      title: item.title,
+      category: item.category,
+      accounts: new Set<string>(),
+      sourceGroup: item.sourceGroup,
+      sourceType: item.sourceType,
+      status: item.status,
+      amount: 0,
+      note: item.note,
+    };
+    single.amount = roundCurrency(single.amount + item.amount);
+    single.accounts.add(item.accountLabel);
+    singleExpenseMap.set(item.parentId, single);
+
+    // Group by normalized expense title regardless of account or budget sheet
+    const itemNormKey = item.title.trim().toLowerCase();
+    const itemEntry = itemAggMap.get(itemNormKey) || {
+      key: itemNormKey,
+      name: item.title.trim(),
+      amount: 0,
+      parentIds: new Set<string>(),
+      categories: new Set<string>(),
+      accounts: new Set<string>(),
+      lastDate: item.date,
+      budgetAmount: 0,
+      withdrawalAmount: 0,
+    };
+    itemEntry.amount = roundCurrency(itemEntry.amount + item.amount);
+    itemEntry.parentIds.add(item.parentId);
+    itemEntry.categories.add(item.category);
+    itemEntry.accounts.add(item.accountLabel);
+    if (item.date > itemEntry.lastDate) {
+      itemEntry.lastDate = item.date;
+    }
+    if (item.sourceGroup === 'budget') {
+      itemEntry.budgetAmount = roundCurrency(itemEntry.budgetAmount + item.amount);
+    } else {
+      itemEntry.withdrawalAmount = roundCurrency(itemEntry.withdrawalAmount + item.amount);
+    }
+    itemAggMap.set(itemNormKey, itemEntry);
+
+    const existingTrend = trendMap.get(item.monthKey) || {
+      key: item.monthKey,
+      label:
+        timeframe === 'year'
+          ? REPORT_MONTH_SHORT[item.monthIndex]
+          : `${REPORT_MONTH_SHORT[item.monthIndex]} '${String(item.year).slice(-2)}`,
+      budgetAmount: 0,
+      withdrawalAmount: 0,
+      total: 0,
+    };
+    if (item.sourceGroup === 'budget') {
+      existingTrend.budgetAmount = roundCurrency(existingTrend.budgetAmount + item.amount);
+    } else {
+      existingTrend.withdrawalAmount = roundCurrency(existingTrend.withdrawalAmount + item.amount);
+    }
+    existingTrend.total = roundCurrency(existingTrend.budgetAmount + existingTrend.withdrawalAmount);
+    trendMap.set(item.monthKey, existingTrend);
+  }
+
+  const byItem: ExpenseItemRanking[] = Array.from(itemAggMap.values())
+    .sort((a, b) => b.amount - a.amount || b.parentIds.size - a.parentIds.size)
+    .map((entry, idx) => {
+      const count = Math.max(1, entry.parentIds.size);
+      return {
+        rank: idx + 1,
+        key: entry.key,
+        name: entry.name,
+        amount: entry.amount,
+        count,
+        averageAmount: roundCurrency(entry.amount / count),
+        sharePct: totalExpenses > 0 ? roundCurrency((entry.amount / totalExpenses) * 100) : 0,
+        categories: Array.from(entry.categories),
+        accounts: Array.from(entry.accounts),
+        lastDate: entry.lastDate,
+        budgetAmount: entry.budgetAmount,
+        withdrawalAmount: entry.withdrawalAmount,
+      };
+    });
+
+  const singleExpensesRanked: RankedSingleExpense[] = Array.from(singleExpenseMap.values())
+    .sort((a, b) => b.amount - a.amount || b.date.localeCompare(a.date))
+    .map((entry, idx) => ({
+      rank: idx + 1,
+      id: entry.id,
+      date: entry.date,
+      period: entry.period,
+      title: entry.title,
+      category: entry.category,
+      accounts: Array.from(entry.accounts),
+      sourceGroup: entry.sourceGroup,
+      sourceType: entry.sourceType,
+      status: entry.status,
+      amount: entry.amount,
+      sharePct: totalExpenses > 0 ? roundCurrency((entry.amount / totalExpenses) * 100) : 0,
+      note: entry.note,
+    }));
+
+  const byAccount = Array.from(accountAggMap.values())
+    .map((a) => ({
+      ...a,
+      sharePct: totalExpenses > 0 ? roundCurrency((a.amount / totalExpenses) * 100) : 0,
+    }))
+    .sort((a, b) => b.amount - a.amount);
+
+  const byCategory: ExpenseCategorySummary[] = Array.from(categoryAggMap.values())
+    .map((c) => ({
+      name: c.name,
+      amount: c.amount,
+      count: Math.max(1, c.parentIds.size),
+      sharePct: totalExpenses > 0 ? roundCurrency((c.amount / totalExpenses) * 100) : 0,
+      budgetAmount: c.budgetAmount,
+      withdrawalAmount: c.withdrawalAmount,
+    }))
+    .sort((a, b) => b.amount - a.amount);
+
+  const monthlyTrend = Array.from(trendMap.values()).sort((a, b) => a.key.localeCompare(b.key));
+  const activeMonthCount = activeMonths.size;
+  const monthlyAverage =
+    activeMonthCount > 0 ? roundCurrency(totalExpenses / activeMonthCount) : 0;
+
+  return {
+    items: filteredItems,
+    totalExpenses,
+    budgetExpensesTotal,
+    bankWithdrawalsTotal,
+    loanExpensesTotal,
+    budgetSharePct: totalExpenses > 0 ? roundCurrency((budgetExpensesTotal / totalExpenses) * 100) : 0,
+    withdrawalSharePct:
+      totalExpenses > 0 ? roundCurrency((bankWithdrawalsTotal / totalExpenses) * 100) : 0,
+    transactionCount: singleExpensesRanked.length,
+    activeMonthCount,
+    monthlyAverage,
+    topAccount: byAccount[0] || null,
+    topCategory: byCategory[0] || null,
+    topExpenseItem: byItem[0] || null,
+    byItem,
+    singleExpensesRanked,
+    byAccount,
+    byCategory,
+    monthlyTrend,
+    availableAccounts: Array.from(accountOptionsMap.values()).sort((a, b) =>
+      a.label.localeCompare(b.label)
+    ),
+    availableCategories: Array.from(categoryOptionsSet).sort((a, b) => a.localeCompare(b)),
+  };
+}
+
+/**
+ * Sanitizes and escapes a CSV cell per RFC 4180 while preventing spreadsheet
+ * formula injection (including leading whitespace/newline bypasses and null bytes).
+ */
+export function escapeSafeCsvCell(value: string | number | null | undefined): string {
+  let str = String(value ?? '').replace(/\0/g, '');
+  if (/^[=+\-@\t\r\n]/.test(str) || /^[=+\-@]/.test(str.trimStart())) {
+    str = `'${str}`;
+  }
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+/**
+ * Generates an RFC 4180 CSV string for the filtered expense report with formula-injection protection.
+ */
+export function buildExpenseReportCsv(items: UnifiedExpenseItem[]): string {
+  const headers = [
+    'Date',
+    'Period',
+    'Source',
+    'Account / Channel',
+    'Account Type',
+    'Category / Fund',
+    'Item',
+    'Status',
+    'Amount',
+    'Note',
+  ];
+  const sourceLabels: Record<UnifiedExpenseSourceType, string> = {
+    budget_expense: 'Budget Sheet',
+    budget_loan: 'Budget Sheet (Loan)',
+    bank_withdrawal: 'Bank Withdrawal',
+    bank_loan: 'Bank Withdrawal (Loan)',
+  };
+
+  const lines = [headers.map(escapeSafeCsvCell).join(',')];
+  for (const item of items) {
+    lines.push(
+      [
+        item.date,
+        item.period,
+        sourceLabels[item.sourceType],
+        item.accountLabel,
+        item.accountType === 'bank_account' ? 'Bank Account' : 'Budget Payment Channel',
+        item.category,
+        item.title,
+        item.status,
+        item.amount.toFixed(2),
+        item.note,
+      ]
+        .map(escapeSafeCsvCell)
+        .join(',')
+    );
+  }
+  return lines.join('\r\n');
+}
+
 

@@ -60,6 +60,7 @@ import {
   computeCurrentRemainingPaid,
   computeFilteredExpenseSubtotals,
   computePaymentChannelSubtotals,
+  escapeSafeCsvCell,
   formatCurrency,
   getPendingAmountToPay,
   getPendingChannelAmountForRow,
@@ -1517,15 +1518,7 @@ export const BudgetSpreadsheetView: React.FC<BudgetSpreadsheetViewProps> = ({
       return Number(num).toFixed(2);
     };
 
-    // Sanitize string cells to prevent CSV / Formula Injection in Excel and Google Sheets
-    const formatCsvCell = (val: string | undefined | null): string => {
-      if (val === undefined || val === null) return '""';
-      let clean = String(val).replace(/"/g, '""');
-      if (/^[=+\-@\t\r\n]/.test(clean) || /^[=+\-@]/.test(clean.trimStart())) {
-        clean = `'${clean}`;
-      }
-      return `"${clean}"`;
-    };
+    const formatCsvCell = (val: string | undefined | null): string => escapeSafeCsvCell(val ?? '');
 
     const lines: string[] = [];
     lines.push(`Period,${formatCsvCell(`${selectedPeriod} (${budget.year})`)},Frequency,${frequency === 'monthly' ? 'Monthly' : 'Bi-Weekly'}`);

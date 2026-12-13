@@ -493,6 +493,12 @@ const primaryApp =
 export let auth: Auth | null = primaryApp ? getAuth(primaryApp) : null;
 export let db: Firestore | null = (() => {
   if (!primaryApp) return null;
+  // Force long-polling with a 20s timeout so proxied/iframe/corporate networks never fail
+  // on initial WebChannel streaming handshakes (FirebaseError: [code=unavailable]).
+  const transportSettings = {
+    experimentalForceLongPolling: true,
+    experimentalLongPollingOptions: { timeoutSeconds: 20 },
+  };
   // Enable fast multi-tab persistent IndexedDB cache in browsers; fall back gracefully to memory cache
   try {
     return initializeFirestore(
@@ -501,7 +507,7 @@ export let db: Firestore | null = (() => {
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
-        experimentalAutoDetectLongPolling: true,
+        ...transportSettings,
       },
       FIRESTORE_DATABASE_ID
     );
@@ -511,7 +517,7 @@ export let db: Firestore | null = (() => {
         primaryApp,
         {
           localCache: memoryLocalCache(),
-          experimentalAutoDetectLongPolling: true,
+          ...transportSettings,
         },
         FIRESTORE_DATABASE_ID
       );
@@ -525,6 +531,16 @@ let activeProjectId = initialConfig.projectId || '';
 // Validate connection to Firestore on boot as required
 async function testConnection() {
   if (!db || typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    window.addEventListener(
+      'online',
+      () => {
+        void testConnection();
+      },
+      { once: true }
+    );
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {

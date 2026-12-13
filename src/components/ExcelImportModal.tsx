@@ -159,14 +159,30 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
 
     try {
       const buffer = await file.arrayBuffer();
-      const wb = XLSX.read(buffer, { type: 'array', sheetRows: MAX_SPREADSHEET_ROWS });
+      const wb = XLSX.read(buffer, {
+        type: 'array',
+        sheetRows: MAX_SPREADSHEET_ROWS,
+        cellFormula: false,
+        cellHTML: false,
+        cellStyles: false,
+        bookVBA: false,
+      });
+      const safeSheetNames = (wb.SheetNames || []).filter(
+        (name) =>
+          typeof name === 'string' &&
+          name.length > 0 &&
+          name !== '__proto__' &&
+          name !== 'constructor' &&
+          name !== 'prototype' &&
+          Object.prototype.hasOwnProperty.call(wb.Sheets, name)
+      );
       setWorkbook(wb);
-      setSheetNames(wb.SheetNames);
+      setSheetNames(safeSheetNames);
 
       const matchingSheet =
-        wb.SheetNames.find((s) => s.toLowerCase().includes(targetPeriod.toLowerCase())) ||
-        wb.SheetNames.find((s) => s.toLowerCase().includes('oct')) ||
-        wb.SheetNames[0] ||
+        safeSheetNames.find((s) => s.toLowerCase().includes(targetPeriod.toLowerCase())) ||
+        safeSheetNames.find((s) => s.toLowerCase().includes('oct')) ||
+        safeSheetNames[0] ||
         '';
       setSelectedSheet(matchingSheet);
 

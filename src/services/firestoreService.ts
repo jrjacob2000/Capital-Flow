@@ -633,7 +633,11 @@ export class FirestoreSyncService {
         workspaceMemoryCache.set(validUid, { data: record, timestamp: Date.now() });
         onUpdate(record);
       },
-      (error) => {
+      (error: any) => {
+        if (error?.code === 'unavailable') {
+          console.warn('Firestore workspace listener temporarily offline; waiting to reconnect.');
+          return;
+        }
         handleFirestoreError(error, OperationType.GET, path);
       }
     );
@@ -678,7 +682,11 @@ export class FirestoreSyncService {
         budgetMemoryCache.set(cacheKey, { data: record, timestamp: Date.now() });
         onUpdate(record);
       },
-      (error) => {
+      (error: any) => {
+        if (error?.code === 'unavailable') {
+          console.warn('Firestore budget listener temporarily offline; waiting to reconnect.');
+          return;
+        }
         handleFirestoreError(error, OperationType.GET, path);
       }
     );

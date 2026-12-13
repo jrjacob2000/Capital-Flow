@@ -46,6 +46,9 @@ import {
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
   validateSourceFromBalance,
+  buildOverallExpenseReport,
+  buildExpenseReportCsv,
+  escapeSafeCsvCell,
   FundAccountSliceEntry,
 } from './budgetCalculations';
 import {
@@ -7860,4 +7863,330 @@ describe('49. Source "From Balance" Validation & Physical Bank Transfer Edge Cas
     assert.equal(overSliceValidation.exceedsFundInAccount, true);
   });
 });
+
+describe('50. Overall Expense Report Across Accounts & CSV Export', () => {
+  it('combines Budget Sheet expenses (including split paymentBreakdown) and Bank Account withdrawals without double-counting savings deposits, transfers, or reallocations', () => {
+    const budget2026: YearBudgetData = {
+      year: 2026,
+      version: '1.26.10',
+      lastUpdated: '2026-12-12T00:00:00.000Z',
+      entryMode: 'monthly',
+      currency: 'PHP',
+      budgets: [],
+      entries: [
+        makeEntry({
+          id: 'e-salary',
+          year: 2026,
+          period: 'Oct',
+          periodIndex: 9,
+          date: '2026-10-05',
+          type: 'income',
+          category: 'Salary & Wages',
+          item: 'Monthly Salary',
+          amount: 80000,
+          actualCost: 80000,
+          status: 'Paid',
+        }),
+        makeEntry({
+          id: 'e-saving',
+          year: 2026,
+          period: 'Oct',
+          periodIndex: 9,
+          date: '2026-10-06',
+          type: 'saving',
+          category: 'Emergency Fund',
+          item: 'Emergency Fund',
+          amount: 10000,
+          actualCost: 10000,
+          status: 'Paid',
+          savingAccountId: 'acc-bpi',
+          savingAccountName: 'BPI Savings',
+        }),
+        makeEntry({
+          id: 'e-groceries-split',
+          year: 2026,
+          period: 'Oct',
+          periodIndex: 9,
+          date: '2026-10-10',
+          type: 'expense',
+          category: 'Food & Groceries',
+          item: 'Supermarket Run',
+          amount: 4000,
+          actualCost: 4000,
+          paymentMethod: 'Credit Card',
+          paymentBreakdown: { cash: 1500, creditCard: 2500 },
+          status: 'Paid',
+        }),
+        makeEntry({
+          id: 'e-electric-pending',
+          year: 2026,
+          period: 'Nov',
+          periodIndex: 10,
+          date: '2026-11-15',
+          type: 'expense',
+          category: 'Utilities',
+          item: 'Meralco Bill',
+          amount: 3200,
+          estimatedCost: 3200,
+          paymentMethod: 'GCash Transfer',
+          status: 'Pending',
+        }),
+      ],
+    };
+
+    const ledger: SavingsLedgerData = {
+      version: '1.26.10',
+      lastUpdated: '2026-12-12T00:00:00.000Z',
+      currency: 'PHP',
+      initialCapital: 50000,
+      accounts: [
+        {
+          id: 'acc-bpi',
+          name: 'BPI Savings',
+          type: 'Traditional Bank (Savings / Checking)',
+          balance: 40000,
+          color: '#2563eb',
+        },
+        {
+          id: 'acc-check',
+          name: 'Checking Account',
+          type: 'Traditional Bank (Savings / Checking)',
+          balance: 10000,
+          color: '#10b981',
+        },
+      ],
+      transactions: [
+        {
+          id: 'tx-budget-sync',
+          date: '2026-10-06',
+          year: 2026,
+          period: 'Oct',
+          amount: 10000,
+          accountId: 'acc-bpi',
+          accountName: 'BPI Savings',
+          source: 'budget_sync',
+          category: 'Emergency Fund',
+          note: 'Budget Sync: Emergency Fund',
+        },
+        {
+          id: 'tx-transfer',
+          date: '2026-10-07',
+          year: 2026,
+          period: 'Oct',
+          amount: 5000,
+          accountId: 'acc-bpi',
+          accountName: 'BPI Savings',
+          toAccountId: 'acc-check',
+          toAccountName: 'Checking Account',
+          source: 'transfer',
+          category: 'General Reserves / Starting Capital',
+          note: 'Internal transfer',
+        },
+        {
+          id: 'tx-realloc',
+          date: '2026-10-08',
+          year: 2026,
+          period: 'Oct',
+          amount: 2000,
+          accountId: 'acc-bpi',
+          accountName: 'BPI Savings',
+          source: 'reallocation',
+          category: 'Emergency Fund',
+          toCategory: 'Travel Fund',
+          note: 'Reallocation',
+        },
+        {
+          id: 'tx-withdraw-travel',
+          date: '2026-10-18',
+          year: 2026,
+          period: 'Oct',
+          amount: 6000,
+          accountId: 'acc-bpi',
+          accountName: 'BPI Savings',
+          source: 'withdrawal',
+          category: 'Travel Fund',
+          note: 'Withdrawal: Flight Tickets',
+        },
+        {
+          id: 'tx-withdraw-loan',
+          date: '2026-11-05',
+          year: 2026,
+          period: 'Nov',
+          amount: 15000,
+          accountId: 'acc-check',
+          accountName: 'Checking Account',
+          source: 'withdrawal',
+          category: 'Housing Loan Fund',
+          note: 'Nov PDC Loan Payment',
+        },
+      ],
+      loans: [
+        {
+          id: 'loan-housing-1',
+          name: 'Housing Loan',
+          direction: 'borrowed',
+          category: 'Housing / Mortgage',
+          principalAmount: 500000,
+          totalContractAmount: 500000,
+          installmentAmount: 15000,
+          totalInstallments: 36,
+          initialPaidAmount: 0,
+          initialInstallmentsPaid: 0,
+          startDate: '2026-01-01',
+          frequency: 'monthly',
+          status: 'active',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          payments: [
+            {
+              id: 'lp-1',
+              loanId: 'loan-housing-1',
+              date: '2026-11-05',
+              amount: 15000,
+              source: 'manual_payment',
+              accountId: 'acc-check',
+              accountName: 'Checking Account',
+              ledgerTransactionId: 'tx-withdraw-loan',
+            },
+          ],
+        },
+      ],
+    };
+
+    // 1. Default settled Full Year 2026 report:
+    // Budget paid = 4,000 (1,500 Cash + 2,500 Credit Card); Bank withdrawals = 6,000 + 15,000 = 21,000; Total = 25,000
+    const report = buildOverallExpenseReport([budget2026], ledger, {
+      selectedYear: 2026,
+      frequency: 'monthly',
+      timeframe: 'year',
+    });
+
+    assert.equal(report.totalExpenses, 25000);
+    assert.equal(report.budgetExpensesTotal, 4000);
+    assert.equal(report.bankWithdrawalsTotal, 21000);
+    assert.equal(report.loanExpensesTotal, 15000);
+    assert.equal(report.activeMonthCount, 2);
+    assert.equal(report.monthlyAverage, 12500);
+    assert.equal(report.topAccount?.label, 'Checking Account');
+    assert.equal(report.topAccount?.amount, 15000);
+
+    // Verify split channels are attributed accurately
+    const ccAcc = report.byAccount.find((a) => a.label === 'Credit Card');
+    const cashAcc = report.byAccount.find((a) => a.label === 'Cash');
+    assert.equal(ccAcc?.amount, 2500);
+    assert.equal(cashAcc?.amount, 1500);
+
+    // 2. Including pending budget items adds the 3,200 Meralco Bill
+    const withPending = buildOverallExpenseReport([budget2026], ledger, {
+      selectedYear: 2026,
+      frequency: 'monthly',
+      timeframe: 'year',
+      includePendingBudget: true,
+    });
+    assert.equal(withPending.totalExpenses, 28200);
+
+    // 3. Filtering to Oct period isolates Oct spending (4,000 budget + 6,000 BPI withdrawal = 10,000)
+    const octOnly = buildOverallExpenseReport([budget2026], ledger, {
+      selectedYear: 2026,
+      frequency: 'monthly',
+      timeframe: 'period',
+      selectedPeriod: 'Oct',
+    });
+    assert.equal(octOnly.totalExpenses, 10000);
+
+    // 4. Filtering strictly to Bank Withdrawals excludes Budget Sheet rows
+    const bankOnly = buildOverallExpenseReport([budget2026], ledger, {
+      selectedYear: 2026,
+      frequency: 'monthly',
+      timeframe: 'year',
+      sourceFilter: 'withdrawal',
+    });
+    assert.equal(bankOnly.totalExpenses, 21000);
+    assert.equal(bankOnly.budgetExpensesTotal, 0);
+
+    // 5. CSV export includes headers and neutralizes formula injection characters
+    const maliciousItem = {
+      ...report.items[0]!,
+      title: '=SUM(A1:A2)',
+      note: '+cmd|calc',
+    };
+    const csv = buildExpenseReportCsv([maliciousItem]);
+    assert.ok(csv.startsWith('Date,Period,Source,Account / Channel,Account Type,Category / Fund,Item,Status,Amount,Note'));
+    assert.ok(csv.includes("'=SUM(A1:A2)"));
+    assert.ok(csv.includes("'+cmd|calc"));
+
+    // 6. Verify account-agnostic Expense Ranking (byItem & singleExpensesRanked)
+    assert.equal(report.topExpenseItem?.name, 'Nov PDC Loan Payment');
+    assert.equal(report.topExpenseItem?.amount, 15000);
+    assert.equal(report.byItem.length, 3);
+    assert.equal(report.byItem[0]?.rank, 1);
+    assert.equal(report.byItem[0]?.amount, 15000);
+    assert.equal(report.byItem[1]?.rank, 2);
+    assert.equal(report.byItem[1]?.name, 'Flight Tickets');
+    assert.equal(report.byItem[1]?.amount, 6000);
+    // Split payment Supermarket Run (1,500 Cash + 2,500 Credit Card) ranks as 1 combined expense of 4,000
+    assert.equal(report.byItem[2]?.rank, 3);
+    assert.equal(report.byItem[2]?.name, 'Supermarket Run');
+    assert.equal(report.byItem[2]?.amount, 4000);
+    assert.equal(report.byItem[2]?.count, 1);
+    assert.equal(report.singleExpensesRanked.length, 3);
+    assert.equal(report.singleExpensesRanked[2]?.amount, 4000);
+    assert.deepEqual(report.singleExpensesRanked[2]?.accounts.sort(), ['Cash', 'Credit Card']);
+
+    // Filtering by itemKeyFilter isolates that expense across split channels
+    const supermarketOnly = buildOverallExpenseReport([budget2026], ledger, {
+      selectedYear: 2026,
+      frequency: 'monthly',
+      timeframe: 'year',
+      itemKeyFilter: 'supermarket run',
+    });
+    assert.equal(supermarketOnly.totalExpenses, 4000);
+    assert.equal(supermarketOnly.transactionCount, 1);
+
+    // 7. Session persistence preserves 'reports' tab
+    FinanceStorageService.saveUiSessionState({
+      currentYear: 2026,
+      frequency: 'monthly',
+      activeTab: 'reports',
+    });
+    assert.equal(FinanceStorageService.loadUiSessionState()?.activeTab, 'reports');
+
+    // 8. Category count does not double-count split-payment entries (Supermarket Run = 1 entry, not 2)
+    const groceriesCat = report.byCategory.find((c) => c.name === 'Food & Groceries');
+    assert.equal(groceriesCat?.amount, 4000);
+    assert.equal(groceriesCat?.count, 1);
+
+    // 9. Reversed custom date range (startDate > endDate) normalizes automatically instead of returning 0 rows
+    const reversedCustom = buildOverallExpenseReport([budget2026], ledger, {
+      selectedYear: 2026,
+      frequency: 'monthly',
+      timeframe: 'custom',
+      startDate: '2026-10-31',
+      endDate: '2026-10-01',
+    });
+    assert.equal(reversedCustom.totalExpenses, 10000);
+
+    // 10. CSV escaping neutralizes leading-whitespace, newline, tab formula prefixes, and strips null bytes
+    assert.equal(escapeSafeCsvCell(' =SUM(A1:A2)'), "' =SUM(A1:A2)");
+    assert.equal(escapeSafeCsvCell('\t@cmd'), "'\t@cmd");
+    assert.equal(escapeSafeCsvCell('\n+1+1'), `"\n+1+1"`.replace('"\n', `"'` + '\n'));
+    assert.equal(escapeSafeCsvCell('Rent\0Payment'), 'RentPayment');
+
+    // 11. Malformed bank account colors fall back safely to default hex color
+    const ledgerBadColor: SavingsLedgerData = {
+      ...ledger,
+      accounts: ledger.accounts.map((a) =>
+        a.id === 'acc-bpi' ? { ...a, color: 'javascript:alert(1)' } : a
+      ),
+    };
+    const badColorReport = buildOverallExpenseReport([budget2026], ledgerBadColor, {
+      selectedYear: 2026,
+      frequency: 'monthly',
+      timeframe: 'year',
+    });
+    const bpiSummary = badColorReport.byAccount.find((a) => a.label === 'BPI Savings');
+    assert.equal(bpiSummary?.color, '#f43f5e');
+  });
+});
+
 
