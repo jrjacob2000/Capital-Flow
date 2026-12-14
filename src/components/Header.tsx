@@ -276,7 +276,7 @@ export const Header: React.FC<HeaderProps> = ({
                     }}
                     className="flex items-center gap-1 sm:gap-2 min-h-[32px] sm:min-h-[38px] pl-1.5 pr-1.5 sm:pl-2 sm:pr-2.5 py-1 rounded-xl bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
                   >
-                    {driveStatus.userPhoto ? (
+                    {driveStatus.userPhoto && /^https:\/\//i.test(driveStatus.userPhoto) ? (
                       <img
                         src={driveStatus.userPhoto}
                         alt={driveStatus.userName || 'User'}

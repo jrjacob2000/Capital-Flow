@@ -21,6 +21,8 @@ import {
   Sparkles,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
+  ArrowUpDown,
 } from 'lucide-react';
 import {
   SavingsLedgerData,
@@ -54,6 +56,7 @@ import {
   applyFundSliceOutflow,
   reconcileFundAndAccountSlices,
   validateSourceFromBalance,
+  sanitizeHexColor,
 } from '../utils/budgetCalculations';
 import { AccountSelectDropdown } from './AccountSelectDropdown';
 import { CustomSelect } from './CustomSelect';
@@ -178,9 +181,17 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
   const [fundSearchQuery, setFundSearchQuery] = useState('');
   const [selectedFundCategoryGroup, setSelectedFundCategoryGroup] = useState<string>('all');
   const [expandedFundSliceCards, setExpandedFundSliceCards] = useState<Record<string, boolean>>({});
+  const [fundSort, setFundSort] = useState<{
+    key: 'name' | 'balance' | 'share' | 'banks';
+    dir: 'asc' | 'desc';
+  }>({ key: 'balance', dir: 'desc' });
   const [accountSearchQuery, setAccountSearchQuery] = useState('');
   const [selectedAccountTypeFilter, setSelectedAccountTypeFilter] = useState<string>('all');
   const [expandedAccountSliceCards, setExpandedAccountSliceCards] = useState<Record<string, boolean>>({});
+  const [accountSort, setAccountSort] = useState<{
+    key: 'name' | 'balance' | 'earmarked' | 'unallocated' | 'apy';
+    dir: 'asc' | 'desc';
+  }>({ key: 'balance', dir: 'desc' });
 
   // Fund edit/delete state
   const [editingFund, setEditingFund] = useState<CategoryFundSummary | null>(null);
@@ -794,10 +805,11 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           }
           category = linkedEntry.category || category;
         } else if (tx.source === 'manual_deposit' && !tx.category) {
-          if (!/^(Budget Sync|Manual Deposit|Direct Deposit):\s*/i.test(tx.note || '')) {
+          const safeNote = tx.note || '';
+          if (!/^(Budget Sync|Manual Deposit|Direct Deposit):\s*/i.test(safeNote)) {
             return;
           }
-          const cleanNote = tx.note
+          const cleanNote = safeNote
             .replace(/^Budget Sync:\s*/i, '')
             .replace(/^Manual Deposit:\s*/i, '')
             .replace(/^Direct Deposit:\s*/i, '')
@@ -815,7 +827,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
             return;
           }
         } else {
-          const cleanNote = tx.note
+          const cleanNote = (tx.note || '')
             .replace(/^Budget Sync:\s*/i, '')
             .replace(/^Manual Deposit:\s*/i, '')
             .replace(/^Direct Deposit:\s*/i, '')
@@ -1019,7 +1031,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
         return false;
       }
       if (selectedFundFilter !== 'all') {
-        const cleanNote = tx.note.replace(/^(Budget Sync|Withdrawal|Manual Deposit):\s*/i, '').trim().toLowerCase();
+        const cleanNote = (tx.note || '').replace(/^(Budget Sync|Withdrawal|Manual Deposit):\s*/i, '').trim().toLowerCase();
         const categoryMatch = (tx.category || '').trim().toLowerCase();
         const toCategoryMatch = (tx.toCategory || '').trim().toLowerCase();
         const filterKey = selectedFundFilter.toLowerCase();
@@ -1039,11 +1051,11 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
       }
       if (txSearchQuery.trim()) {
         const query = txSearchQuery.trim().toLowerCase();
-        const matchNote = tx.note.toLowerCase().includes(query);
-        const matchAcc = tx.accountName.toLowerCase().includes(query);
+        const matchNote = (tx.note || '').toLowerCase().includes(query);
+        const matchAcc = (tx.accountName || '').toLowerCase().includes(query);
         const matchCategory = (tx.category || '').toLowerCase().includes(query);
         const matchToCategory = (tx.toCategory || '').toLowerCase().includes(query);
-        const matchPeriod = tx.period.toLowerCase().includes(query);
+        const matchPeriod = (tx.period || '').toLowerCase().includes(query);
         if (!matchNote && !matchAcc && !matchCategory && !matchToCategory && !matchPeriod) {
           return false;
         }
@@ -1052,9 +1064,21 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
     });
   }, [transactions, selectedSourceFilter, selectedAccountFilter, selectedFundFilter, txSearchQuery]);
 
-  const getAccountTransactionCount = (accountId: string) => {
-    return ledger.transactions.filter((tx) => tx.accountId === accountId || tx.toAccountId === accountId).length;
-  };
+  const accountTransactionCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    ledger.transactions.forEach((tx) => {
+      if (tx.accountId) {
+        counts.set(tx.accountId, (counts.get(tx.accountId) || 0) + 1);
+      }
+      if (tx.toAccountId && tx.toAccountId !== tx.accountId) {
+        counts.set(tx.toAccountId, (counts.get(tx.toAccountId) || 0) + 1);
+      }
+    });
+    return counts;
+  }, [ledger.transactions]);
+
+  const getAccountTransactionCount = (accountId: string) =>
+    accountTransactionCounts.get(accountId) || 0;
 
   const getDefaultFundForAccount = (accountId: string, preferredFund?: string): string =>
     resolveDefaultWithdrawFundForAccount(
@@ -1201,6 +1225,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
     if (isNaN(amountNum) || amountNum <= 0) return;
 
     const acc = ledger.accounts.find((a) => a.id === depositAccountId) || ledger.accounts[0];
+    if (!acc) return;
     const { year, period } = parseDateYearAndPeriod(depositDate);
     const chosenCategory =
       depositCategory === '__custom__' ? depositCustomCategory.trim() : depositCategory.trim();
@@ -1284,8 +1309,8 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
     if (!fromAcc) return;
     const toAcc =
       ledger.accounts.find((a) => a.id === transferToAccountId) ||
-      ledger.accounts.find((a) => a.id !== fromAcc.id) ||
-      ledger.accounts[0];
+      ledger.accounts.find((a) => a.id !== fromAcc.id);
+    if (!toAcc || fromAcc.id === toAcc.id) return;
     const effectiveCategory = resolveDefaultTransferFundForAccount(
       fromAcc.id,
       categoryFunds,
@@ -1727,6 +1752,11 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           new Set(baseFunds.map((f) => f.category || 'Short-Term & General Savings'))
         );
 
+        const effectiveFundCategoryGroup =
+          selectedFundCategoryGroup !== 'all' && !categoryGroups.includes(selectedFundCategoryGroup)
+            ? 'all'
+            : selectedFundCategoryGroup;
+
         const formatGroupChipLabel = (group: string) => {
           const lower = group.toLowerCase();
           if (lower.includes('emergency')) return 'Emergency';
@@ -1740,8 +1770,8 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
         const searchTrimmed = fundSearchQuery.trim().toLowerCase();
         const displayedCategoryFunds = baseFunds.filter((fund) => {
           if (
-            selectedFundCategoryGroup !== 'all' &&
-            (fund.category || 'Short-Term & General Savings') !== selectedFundCategoryGroup
+            effectiveFundCategoryGroup !== 'all' &&
+            (fund.category || 'Short-Term & General Savings') !== effectiveFundCategoryGroup
           ) {
             return false;
           }
@@ -1756,18 +1786,300 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           return true;
         });
 
+        const sortedCategoryFunds = [...displayedCategoryFunds].sort((a, b) => {
+          const mul = fundSort.dir === 'asc' ? 1 : -1;
+          switch (fundSort.key) {
+            case 'name':
+              return mul * a.name.localeCompare(b.name);
+            case 'banks':
+              return mul * (a.accounts.length - b.accounts.length) || b.currentBalance - a.currentBalance;
+            case 'share':
+              return mul * (a.percentageOfTotal - b.percentageOfTotal);
+            case 'balance':
+            default:
+              return mul * (a.currentBalance - b.currentBalance);
+          }
+        });
+
+        const toggleFundSort = (key: 'name' | 'balance' | 'share' | 'banks') => {
+          setFundSort((prev) =>
+            prev.key === key
+              ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' }
+              : { key, dir: key === 'name' ? 'asc' : 'desc' }
+          );
+        };
+
+        const renderFundSortIcon = (key: 'name' | 'balance' | 'share' | 'banks') => {
+          if (fundSort.key !== key) return <ArrowUpDown className="w-3 h-3 opacity-50" />;
+          return fundSort.dir === 'asc' ? (
+            <ChevronUp className="w-3.5 h-3.5 text-slate-900 dark:text-white" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 text-slate-900 dark:text-white" />
+          );
+        };
+
+        const getFundAriaSort = (
+          key: 'name' | 'balance' | 'share' | 'banks'
+        ): 'ascending' | 'descending' | 'none' =>
+          fundSort.key === key ? (fundSort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+
+        const toggleFundRow = (fundId: string) => {
+          setExpandedFundSliceCards((prev) => ({
+            ...prev,
+            [fundId]: !prev[fundId],
+          }));
+        };
+
+        const jumpToBankAccount = (accountId: string) => {
+          setAccountSearchQuery('');
+          setSelectedAccountTypeFilter('all');
+          setActiveTab('accounts');
+          setExpandedAccountSliceCards((prev) => ({
+            ...prev,
+            [accountId]: true,
+          }));
+        };
+
+        const allFundsExpanded =
+          sortedCategoryFunds.length > 0 &&
+          sortedCategoryFunds.every((f) => !!expandedFundSliceCards[f.id]);
+
+        const handleToggleExpandAllFunds = () => {
+          if (allFundsExpanded) {
+            setExpandedFundSliceCards({});
+          } else {
+            const next: Record<string, boolean> = {};
+            sortedCategoryFunds.forEach((f) => {
+              next[f.id] = true;
+            });
+            setExpandedFundSliceCards(next);
+          }
+        };
+
+        const filteredFundsTotalBalance = roundCurrency(
+          sortedCategoryFunds.reduce((s, f) => s + f.currentBalance, 0)
+        );
+        const filteredFundsTotalShare = roundCurrency(
+          sortedCategoryFunds.reduce((s, f) => s + f.percentageOfTotal, 0)
+        );
+
+        const renderFundExpandedDetails = (
+          fund: CategoryFundSummary,
+          isUnallocated: boolean,
+          isCompact: boolean
+        ) => (
+          <div className="space-y-3">
+            {/* Stored in Bank Accounts Breakdown */}
+            <div>
+              <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                Stored in Bank Accounts ({fund.accounts.length})
+              </div>
+              {fund.accounts.length > 0 ? (
+                <div
+                  className={`divide-y divide-slate-200/70 dark:divide-slate-700/60 ${
+                    isCompact ? '' : 'border-t border-b border-slate-200/70 dark:border-slate-700/60'
+                  }`}
+                >
+                  {fund.accounts.map((acc) => {
+                    const slicePct =
+                      fund.currentBalance > 0
+                        ? (acc.amount / fund.currentBalance) * 100
+                        : 0;
+                    const safeAccColor = sanitizeHexColor(acc.accountColor, '#10b981');
+                    return (
+                      <div
+                        key={acc.accountId}
+                        className={`py-2 flex items-center justify-between ${isCompact ? 'gap-2' : 'gap-3'} text-xs`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => jumpToBankAccount(acc.accountId)}
+                          title="Open this Bank Account row"
+                          className="flex items-center gap-2 min-w-0 hover:underline text-left cursor-pointer"
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: safeAccColor }}
+                          />
+                          <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                            {acc.accountName}
+                          </span>
+                          {!isCompact && (
+                            <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                              {slicePct.toFixed(0)}%
+                            </span>
+                          )}
+                        </button>
+
+                        <div className={`flex items-center ${isCompact ? 'gap-2' : 'gap-3'} shrink-0`}>
+                          <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                            {currencySymbol}{formatNumber(acc.amount)}
+                          </span>
+                          {ledger.accounts.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleOpenTransactionModal(
+                                  'transfer',
+                                  acc.accountId,
+                                  isUnallocated
+                                    ? 'General Reserves / Starting Capital'
+                                    : fund.name,
+                                  acc.amount
+                                )
+                              }
+                              className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap cursor-pointer"
+                            >
+                              {isCompact ? 'Move' : 'Move Bank'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenReallocateModal(
+                                isUnallocated
+                                  ? 'General Reserves / Starting Capital'
+                                  : fund.name,
+                                undefined,
+                                acc.accountId,
+                                acc.amount
+                              )
+                            }
+                            className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap cursor-pointer"
+                          >
+                            {isUnallocated ? 'Allocate' : isCompact ? 'Realloc' : 'Reallocate'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400 italic">
+                  No bank account balance assigned yet.
+                </p>
+              )}
+            </div>
+
+            {/* Row Action Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDepositType('manual_deposit');
+                    setDepositCategory(isUnallocated ? '' : fund.name);
+                    setDepositNote('');
+                    const firstAcc = fund.accounts[0];
+                    handleOpenTransactionModal(
+                      'deposit',
+                      firstAcc ? firstAcc.accountId : undefined
+                    );
+                  }}
+                  className="min-h-[34px] px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  + Deposit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const firstAcc = fund.accounts[0];
+                    handleOpenTransactionModal(
+                      'withdraw',
+                      firstAcc ? firstAcc.accountId : undefined,
+                      isUnallocated ? 'General Reserves / Starting Capital' : fund.name
+                    );
+                  }}
+                  className="min-h-[34px] px-3 py-1 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  - Withdraw
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedFundFilter(fund.name);
+                    setSelectedAccountFilter('all');
+                    setActiveTab('transactions');
+                  }}
+                  className={`min-h-[34px] px-3 py-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                    isCompact ? 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700' : ''
+                  }`}
+                >
+                  {isCompact ? 'History' : 'View History'}
+                </button>
+              </div>
+
+              {!isUnallocated && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingFund(fund);
+                      setEditFundName(fund.name);
+                      setEditFundCategory(fund.category || 'Short-Term & General Savings');
+                      setEditFundMergeTarget('');
+                      setEditFundMonthlyTarget(
+                        fund.plannedAnnualTarget
+                          ? String(Math.round(fund.plannedAnnualTarget / 12))
+                          : '0'
+                      );
+                    }}
+                    className="min-h-[34px] px-2.5 py-1 inline-flex items-center gap-1 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" />
+                    <span>{isCompact ? 'Edit' : 'Edit / Merge'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeletingFund(fund);
+                      setDeleteFundReassignTo('General Reserves / Starting Capital');
+                    }}
+                    className="min-h-[34px] px-2.5 py-1 inline-flex items-center gap-1 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+
         return (
         <div className="space-y-3">
           {/* Streamlined Single-Line Section Header */}
-          <div className="flex items-center justify-between gap-2 px-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <div className="text-xs text-slate-600 dark:text-slate-300 truncate">
               <span className="font-bold text-slate-900 dark:text-white">
-                Goal Funds ({displayedCategoryFunds.length}
-                {displayedCategoryFunds.length !== categoryFunds.length ? ` of ${categoryFunds.length}` : ''})
+                Goal Funds ({sortedCategoryFunds.length}
+                {sortedCategoryFunds.length !== categoryFunds.length ? ` of ${categoryFunds.length}` : ''})
               </span>
-              <span className="hidden sm:inline text-slate-400"> &middot; Track how much is set aside for each goal</span>
+              <span className="hidden sm:inline text-slate-400">
+                {' '}
+                &middot; Click any row to view bank accounts &amp; actions
+              </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              {sortedCategoryFunds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleToggleExpandAllFunds}
+                  className="h-8 px-2.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold text-xs rounded-xl border border-slate-200 dark:border-slate-800 transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer shrink-0 shadow-2xs"
+                >
+                  {allFundsExpanded ? (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                      <span>Collapse All</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                      <span>Expand All</span>
+                    </>
+                  )}
+                </button>
+              )}
               {(zeroBalanceFundCount > 0 || hideZeroBalanceFunds) && (
                 <button
                   type="button"
@@ -1802,14 +2114,14 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           </div>
 
           {/* Quick Search + Category Filter Bar */}
-          {(categoryFunds.length > 3 || fundSearchQuery.trim() || selectedFundCategoryGroup !== 'all') && (
+          {(categoryFunds.length > 3 || fundSearchQuery.trim() || effectiveFundCategoryGroup !== 'all') && (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
               <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
                 <button
                   type="button"
                   onClick={() => setSelectedFundCategoryGroup('all')}
                   className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                    selectedFundCategoryGroup === 'all'
+                    effectiveFundCategoryGroup === 'all'
                       ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
                       : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
@@ -1820,7 +2132,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                   const count = baseFunds.filter(
                     (f) => (f.category || 'Short-Term & General Savings') === group
                   ).length;
-                  const isSelected = selectedFundCategoryGroup === group;
+                  const isSelected = effectiveFundCategoryGroup === group;
                   return (
                     <button
                       key={group}
@@ -1847,12 +2159,14 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                   value={fundSearchQuery}
                   onChange={(e) => setFundSearchQuery(e.target.value)}
                   placeholder="Search fund or bank..."
+                  aria-label="Search goal funds or bank accounts"
                   className="w-full h-8 pl-8 pr-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 outline-none"
                 />
                 {fundSearchQuery && (
                   <button
                     type="button"
                     onClick={() => setFundSearchQuery('')}
+                    aria-label="Clear search"
                     className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                     title="Clear search"
                   >
@@ -1863,7 +2177,7 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
             </div>
           )}
 
-          {displayedCategoryFunds.length === 0 ? (
+          {sortedCategoryFunds.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 text-center space-y-2">
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                 No Goal Funds match your current filter
@@ -1881,262 +2195,314 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
               </button>
             </div>
           ) : (
-          /* Compact Category Funds Grid */
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-            {displayedCategoryFunds.map((fund) => {
-              const isUnallocated = fund.id === 'fund-general-unallocated';
-              const targetPct =
-                fund.plannedAnnualTarget && fund.plannedAnnualTarget > 0
-                  ? Math.min(100, (fund.currentBalance / fund.plannedAnnualTarget) * 100)
-                  : fund.percentageOfTotal;
-              const isSlicesExpanded = !!expandedFundSliceCards[fund.id];
-              const visibleAccounts = isSlicesExpanded
-                ? fund.accounts
-                : fund.accounts.slice(0, 2);
-              const hiddenAccountCount = Math.max(0, fund.accounts.length - 2);
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              {/* Desktop Expandable Data Grid */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      <th scope="col" aria-sort={getFundAriaSort('name')} className="py-2.5 pl-4 pr-3">
+                        <button
+                          type="button"
+                          onClick={() => toggleFundSort('name')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            fundSort.key === 'name' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
+                        >
+                          <span>Goal Fund</span>
+                          {renderFundSortIcon('name')}
+                        </button>
+                      </th>
+                      <th scope="col" aria-sort={getFundAriaSort('banks')} className="py-2.5 px-3 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleFundSort('banks')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            fundSort.key === 'banks' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
+                        >
+                          <span>Held In</span>
+                          {renderFundSortIcon('banks')}
+                        </button>
+                      </th>
+                      <th scope="col" className="py-2.5 px-3 whitespace-nowrap">Target / Progress</th>
+                      <th scope="col" aria-sort={getFundAriaSort('share')} className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleFundSort('share')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            fundSort.key === 'share' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
+                        >
+                          <span>Share</span>
+                          {renderFundSortIcon('share')}
+                        </button>
+                      </th>
+                      <th scope="col" aria-sort={getFundAriaSort('balance')} className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleFundSort('balance')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            fundSort.key === 'balance' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
+                        >
+                          <span>Balance</span>
+                          {renderFundSortIcon('balance')}
+                        </button>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
+                    {sortedCategoryFunds.map((fund) => {
+                      const isUnallocated = fund.id === 'fund-general-unallocated';
+                      const isExpanded = !!expandedFundSliceCards[fund.id];
+                      const safeFundColor = sanitizeHexColor(fund.color, '#10b981');
+                      const targetPct =
+                        fund.plannedAnnualTarget && fund.plannedAnnualTarget > 0
+                          ? Math.min(100, (fund.currentBalance / fund.plannedAnnualTarget) * 100)
+                          : fund.percentageOfTotal;
+                      const heldInLabel =
+                        fund.accounts.length === 0
+                          ? 'Unassigned'
+                          : fund.accounts.length === 1
+                          ? fund.accounts[0].accountName
+                          : `${fund.accounts.length} bank accounts`;
 
-              return (
-                <div
-                  key={fund.id}
-                  className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-3.5 hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
-                >
-                  <div className="space-y-3">
-                    {/* Top Row: Fund Identity + Balance */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <span
-                          className="w-3 h-3 rounded-full shrink-0 mt-1"
-                          style={{ backgroundColor: fund.color }}
-                        />
-                        <div className="min-w-0">
-                          <h4
-                            className="font-bold text-sm text-slate-900 dark:text-white truncate"
-                            title={fund.name}
-                          >
-                            {fund.name}
-                          </h4>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                            {fund.category} &middot; {fund.percentageOfTotal.toFixed(1)}% of capital
-                          </p>
-                        </div>
-                      </div>
-
-                      {!isUnallocated && (
-                        <div className="flex items-center gap-0.5 shrink-0 -mr-1 -mt-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingFund(fund);
-                              setEditFundName(fund.name);
-                              setEditFundCategory(fund.category || 'Short-Term & General Savings');
-                              setEditFundMergeTarget('');
-                              setEditFundMonthlyTarget(
-                                fund.plannedAnnualTarget ? String(Math.round(fund.plannedAnnualTarget / 12)) : '0'
-                              );
+                      return (
+                        <React.Fragment key={fund.id}>
+                          <tr
+                            onClick={() => toggleFundRow(fund.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                toggleFundRow(fund.id);
+                              }
                             }}
-                            className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
-                            title="Edit or merge fund"
+                            tabIndex={0}
+                            className={`transition-colors cursor-pointer focus-visible:outline-none focus-visible:bg-indigo-50/60 dark:focus-visible:bg-indigo-950/30 ${
+                              isExpanded
+                                ? 'bg-slate-50/90 dark:bg-slate-800/40'
+                                : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+                            }`}
                           >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeletingFund(fund);
-                              setDeleteFundReassignTo('General Reserves / Starting Capital');
-                            }}
-                            className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg transition-colors cursor-pointer"
-                            title="Remove fund"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Balance + Target Progress */}
-                    <div>
-                      <div className="flex items-baseline justify-between gap-2">
-                        <div className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                          {currencySymbol}{formatNumber(fund.currentBalance)}
-                        </div>
-                        {fund.plannedAnnualTarget && fund.plannedAnnualTarget > 0 ? (
-                          <span className="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
-                            {((fund.currentBalance / fund.plannedAnnualTarget) * 100).toFixed(0)}% of {currencySymbol}{formatNumber(fund.plannedAnnualTarget)}/yr
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-slate-400">
-                            {isUnallocated ? 'Unassigned pool' : 'Open reserve'}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="mt-1.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full h-1.5 overflow-hidden">
-                        <div
-                          className="h-full rounded-full transition-all duration-500"
-                          style={{
-                            width: `${Math.min(100, Math.max(3, targetPct))}%`,
-                            backgroundColor: fund.color,
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    {/* Stored In Accounts (Collapsible Flat Hairline List — Uniform Card Height) */}
-                    <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span>
-                          Stored in Bank Accounts ({fund.accounts.length})
-                        </span>
-                        <span className="font-mono tabular-nums">
-                          {fund.transactionCount} {fund.transactionCount === 1 ? 'entry' : 'entries'}
-                        </span>
-                      </div>
-
-                      {fund.accounts.length > 0 ? (
-                        <div>
-                          <div className="divide-y divide-slate-100 dark:divide-slate-800/60">
-                            {visibleAccounts.map((acc) => (
-                              <div
-                                key={acc.accountId}
-                                className="py-1 flex items-center justify-between gap-2 text-xs"
-                              >
+                            <td className="py-3 pl-4 pr-3 max-w-[300px]">
+                              <div className="flex items-center gap-2.5 min-w-0">
                                 <button
                                   type="button"
-                                  onClick={() => setActiveTab('accounts')}
-                                  title="View in Bank Accounts"
-                                  className="flex items-center gap-1.5 min-w-0 hover:underline text-left cursor-pointer"
+                                  aria-expanded={isExpanded}
+                                  aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${fund.name}`}
+                                  tabIndex={-1}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleFundRow(fund.id);
+                                  }}
+                                  className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
                                 >
-                                  <span
-                                    className="w-2 h-2 rounded-full shrink-0"
-                                    style={{ backgroundColor: acc.accountColor || '#10b981' }}
-                                  />
-                                  <span className="text-slate-700 dark:text-slate-300 truncate">
-                                    {acc.accountName}
-                                  </span>
-                                </button>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                                    {currencySymbol}{formatNumber(acc.amount)}
-                                  </span>
-                                  {ledger.accounts.length > 1 && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleOpenTransactionModal(
-                                          'transfer',
-                                          acc.accountId,
-                                          isUnallocated
-                                            ? 'General Reserves / Starting Capital'
-                                            : fund.name,
-                                          acc.amount
-                                        )
-                                      }
-                                      title="Move physical Bank Account location for this Goal Fund"
-                                      className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-                                    >
-                                      Move Bank
-                                    </button>
+                                  {isExpanded ? (
+                                    <ChevronDown className="w-4 h-4" />
+                                  ) : (
+                                    <ChevronRight className="w-4 h-4" />
                                   )}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleOpenReallocateModal(
-                                        isUnallocated
-                                          ? 'General Reserves / Starting Capital'
-                                          : fund.name,
-                                        undefined,
-                                        acc.accountId,
-                                        acc.amount
-                                      )
-                                    }
-                                    className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                </button>
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: safeFundColor }}
+                                />
+                                <div className="min-w-0">
+                                  <div
+                                    className="font-semibold text-slate-900 dark:text-white truncate"
+                                    title={fund.name}
                                   >
-                                    {isUnallocated ? 'Allocate' : 'Reallocate'}
-                                  </button>
+                                    {fund.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                    {fund.category}
+                                    <span aria-hidden="true"> &middot; </span>
+                                    <span className="font-mono tabular-nums">
+                                      {fund.transactionCount} {fund.transactionCount === 1 ? 'entry' : 'entries'}
+                                    </span>
+                                  </div>
                                 </div>
                               </div>
-                            ))}
-                          </div>
+                            </td>
 
-                          {fund.accounts.length > 2 && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedFundSliceCards((prev) => ({
-                                  ...prev,
-                                  [fund.id]: !prev[fund.id],
-                                }))
-                              }
-                              className="mt-1 w-full pt-1 border-t border-slate-100 dark:border-slate-800/60 flex items-center justify-center gap-1 text-[11px] font-semibold text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 transition-colors cursor-pointer"
-                            >
-                              {isSlicesExpanded ? (
-                                <>
-                                  <span>Show less</span>
-                                  <ChevronUp className="w-3 h-3" />
-                                </>
-                              ) : (
-                                <>
-                                  <span>
-                                    +{hiddenAccountCount} more bank{hiddenAccountCount === 1 ? '' : 's'} (Show all {fund.accounts.length})
-                                  </span>
-                                  <ChevronDown className="w-3 h-3" />
-                                </>
-                              )}
-                            </button>
+                            <td className="py-3 px-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              {heldInLabel}
+                            </td>
+
+                            <td className="py-3 px-3 min-w-[180px]">
+                              <div className="space-y-1">
+                                <div className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  {fund.plannedAnnualTarget && fund.plannedAnnualTarget > 0 ? (
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                      {((fund.currentBalance / fund.plannedAnnualTarget) * 100).toFixed(0)}% of {currencySymbol}{formatNumber(fund.plannedAnnualTarget)}/yr
+                                    </span>
+                                  ) : (
+                                    <span className="font-sans text-slate-400">
+                                      {isUnallocated ? 'Unassigned pool' : 'Open reserve'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="w-36 bg-slate-100 dark:bg-slate-800 rounded-full h-1.5 overflow-hidden">
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${Math.min(100, Math.max(fund.currentBalance > 0 ? 3 : 0, targetPct))}%`,
+                                      backgroundColor: safeFundColor,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                              {fund.percentageOfTotal.toFixed(1)}%
+                            </td>
+
+                            <td className="py-3 pl-3 pr-4 text-right font-mono tabular-nums font-bold text-sm text-slate-900 dark:text-white whitespace-nowrap">
+                              {currencySymbol}{formatNumber(fund.currentBalance)}
+                            </td>
+                          </tr>
+
+                          {isExpanded && (
+                            <tr className="bg-slate-50/70 dark:bg-slate-800/25">
+                              <td colSpan={5} className="px-4 py-3.5 pl-12">
+                                {renderFundExpandedDetails(fund, isUnallocated, false)}
+                              </td>
+                            </tr>
                           )}
-                        </div>
-                      ) : (
-                        <p className="text-[11px] text-slate-400 italic">No account balance assigned yet</p>
-                      )}
-                    </div>
-                  </div>
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 text-xs font-bold text-slate-900 dark:text-white">
+                      <td className="py-2.5 pl-4 pr-3" colSpan={3}>
+                        Total ({sortedCategoryFunds.length}{' '}
+                        {sortedCategoryFunds.length === 1 ? 'fund' : 'funds'})
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {filteredFundsTotalShare.toFixed(1)}%
+                      </td>
+                      <td className="py-2.5 pl-3 pr-4 text-right font-mono tabular-nums text-sm whitespace-nowrap">
+                        {currencySymbol}{formatNumber(filteredFundsTotalBalance)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
 
-                  {/* Card Footer Quick Actions */}
-                  <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedFundFilter(fund.name);
-                        setSelectedAccountFilter('all');
-                        setActiveTab('transactions');
-                      }}
-                      className="min-h-[36px] px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      History
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const firstAcc = fund.accounts[0];
-                        handleOpenTransactionModal(
-                          'withdraw',
-                          firstAcc ? firstAcc.accountId : undefined,
-                          isUnallocated ? 'General Reserves / Starting Capital' : fund.name
-                        );
-                      }}
-                      className="min-h-[36px] px-2 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      - Withdraw
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDepositType('manual_deposit');
-                        setDepositCategory(isUnallocated ? '' : fund.name);
-                        setDepositNote('');
-                        const firstAcc = fund.accounts[0];
-                        handleOpenTransactionModal('deposit', firstAcc ? firstAcc.accountId : undefined);
-                      }}
-                      className="min-h-[36px] px-2 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      + Deposit
-                    </button>
+              {/* Mobile Expandable List */}
+              <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800/80">
+                <div className="px-3.5 py-2 bg-slate-50/70 dark:bg-slate-800/40 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                    Sort by
+                  </span>
+                  <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
+                    {(
+                      [
+                        { key: 'balance', label: 'Balance' },
+                        { key: 'name', label: 'Name' },
+                        { key: 'share', label: 'Share' },
+                        { key: 'banks', label: 'Banks' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => toggleFundSort(opt.key)}
+                        className={`h-6 px-2 rounded-md font-semibold inline-flex items-center gap-0.5 whitespace-nowrap cursor-pointer transition-colors ${
+                          fundSort.key === opt.key
+                            ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/60'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {fundSort.key === opt.key &&
+                          (fundSort.dir === 'asc' ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          ))}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              );
-            })}
-          </div>
+                {sortedCategoryFunds.map((fund) => {
+                  const isUnallocated = fund.id === 'fund-general-unallocated';
+                  const isExpanded = !!expandedFundSliceCards[fund.id];
+                  const safeFundColor = sanitizeHexColor(fund.color, '#10b981');
+                  const heldInLabel =
+                    fund.accounts.length === 0
+                      ? 'Unassigned'
+                      : fund.accounts.length === 1
+                      ? fund.accounts[0].accountName
+                      : `${fund.accounts.length} banks`;
+
+                  return (
+                    <div key={fund.id}>
+                      <button
+                        type="button"
+                        onClick={() => toggleFundRow(fund.id)}
+                        aria-expanded={isExpanded}
+                        className="w-full text-left p-3.5 flex items-start justify-between gap-3 cursor-pointer hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span className="text-slate-400 mt-0.5 shrink-0">
+                            {isExpanded ? (
+                              <ChevronDown className="w-4 h-4" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4" />
+                            )}
+                          </span>
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: safeFundColor }}
+                              />
+                              <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {fund.name}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {heldInLabel}
+                              <span aria-hidden="true"> &middot; </span>
+                              <span className="font-mono tabular-nums">
+                                {fund.percentageOfTotal.toFixed(1)}%
+                              </span>
+                              {fund.plannedAnnualTarget && fund.plannedAnnualTarget > 0 && (
+                                <>
+                                  <span aria-hidden="true"> &middot; </span>
+                                  <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                                    {((fund.currentBalance / fund.plannedAnnualTarget) * 100).toFixed(0)}% goal
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white shrink-0">
+                          {currencySymbol}{formatNumber(fund.currentBalance)}
+                        </div>
+                      </button>
+
+                      {isExpanded && (
+                        <div className="px-3.5 pb-3.5 pt-2 bg-slate-50/70 dark:bg-slate-800/25 border-t border-slate-100 dark:border-slate-800">
+                          {renderFundExpandedDetails(fund, isUnallocated, true)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="p-3.5 bg-slate-50/80 dark:bg-slate-800/40 flex items-center justify-between text-xs font-bold text-slate-900 dark:text-white">
+                  <span>Total ({sortedCategoryFunds.length})</span>
+                  <span className="font-mono tabular-nums">
+                    {currencySymbol}{formatNumber(filteredFundsTotalBalance)}
+                  </span>
+                </div>
+              </div>
+            </div>
           )}
         </div>
         );
@@ -2180,20 +2546,363 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
           return true;
         });
 
+        const accountRowsData = displayedAccounts.map((acc) => {
+          const share = totalCapital > 0 ? (acc.balance / totalCapital) * 100 : 0;
+          const txCount = getAccountTransactionCount(acc.id);
+          const allocatedSlices = categoryFunds
+            .filter((cf) => cf.id !== 'fund-general-unallocated' && cf.currentBalance > 0.005)
+            .map((cf) => {
+              const match = cf.accounts.find((a) => a.accountId === acc.id);
+              return match && match.amount > 0.005
+                ? {
+                    id: cf.id,
+                    name: cf.name,
+                    color: sanitizeHexColor(cf.color, '#10b981'),
+                    amount: roundCurrency(match.amount),
+                  }
+                : null;
+            })
+            .filter(Boolean) as { id: string; name: string; color: string; amount: number }[];
+          const allocatedTotal = roundCurrency(
+            allocatedSlices.reduce((s, item) => s + item.amount, 0)
+          );
+          const unallocatedAmt = Math.max(0, roundCurrency(acc.balance - allocatedTotal));
+          const accountFundRows = [
+            ...allocatedSlices.map((s) => ({
+              fundId: s.id,
+              name: s.name,
+              categoryKey: s.name,
+              color: s.color,
+              amount: s.amount,
+              isUnallocated: false,
+            })),
+            ...(unallocatedAmt > 0.005
+              ? [
+                  {
+                    fundId: 'fund-general-unallocated',
+                    name: 'General Reserves (Unallocated)',
+                    categoryKey: 'General Reserves / Starting Capital',
+                    color: '#64748b',
+                    amount: unallocatedAmt,
+                    isUnallocated: true,
+                  },
+                ]
+              : []),
+          ];
+
+          return {
+            acc,
+            share,
+            txCount,
+            allocatedSlices,
+            allocatedTotal,
+            unallocatedAmt,
+            accountFundRows,
+          };
+        });
+
+        const sortedAccountRows = [...accountRowsData].sort((a, b) => {
+          const mul = accountSort.dir === 'asc' ? 1 : -1;
+          switch (accountSort.key) {
+            case 'name':
+              return mul * a.acc.name.localeCompare(b.acc.name);
+            case 'earmarked':
+              return mul * (a.allocatedTotal - b.allocatedTotal);
+            case 'unallocated':
+              return mul * (a.unallocatedAmt - b.unallocatedAmt);
+            case 'apy':
+              return mul * ((a.acc.apy || 0) - (b.acc.apy || 0));
+            case 'balance':
+            default:
+              return mul * (a.acc.balance - b.acc.balance);
+          }
+        });
+
+        const toggleAccountSort = (
+          key: 'name' | 'balance' | 'earmarked' | 'unallocated' | 'apy'
+        ) => {
+          setAccountSort((prev) =>
+            prev.key === key
+              ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' }
+              : { key, dir: key === 'name' ? 'asc' : 'desc' }
+          );
+        };
+
+        const renderAccountSortIcon = (
+          key: 'name' | 'balance' | 'earmarked' | 'unallocated' | 'apy'
+        ) => {
+          if (accountSort.key !== key) return <ArrowUpDown className="w-3 h-3 opacity-50" />;
+          return accountSort.dir === 'asc' ? (
+            <ChevronUp className="w-3.5 h-3.5 text-slate-900 dark:text-white" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 text-slate-900 dark:text-white" />
+          );
+        };
+
+        const getAccountAriaSort = (
+          key: 'name' | 'balance' | 'earmarked' | 'unallocated' | 'apy'
+        ): 'ascending' | 'descending' | 'none' =>
+          accountSort.key === key ? (accountSort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+
+        const toggleAccountRow = (accountId: string) => {
+          setExpandedAccountSliceCards((prev) => ({
+            ...prev,
+            [accountId]: !prev[accountId],
+          }));
+        };
+
+        const jumpToGoalFund = (fundId: string) => {
+          setFundSearchQuery('');
+          setSelectedFundCategoryGroup('all');
+          setHideZeroBalanceFunds(false);
+          setActiveTab('sinking_funds');
+          setExpandedFundSliceCards((prev) => ({
+            ...prev,
+            [fundId]: true,
+          }));
+        };
+
+        const allAccountsExpanded =
+          sortedAccountRows.length > 0 &&
+          sortedAccountRows.every((r) => !!expandedAccountSliceCards[r.acc.id]);
+
+        const handleToggleExpandAllAccounts = () => {
+          if (allAccountsExpanded) {
+            setExpandedAccountSliceCards({});
+          } else {
+            const next: Record<string, boolean> = {};
+            sortedAccountRows.forEach((r) => {
+              next[r.acc.id] = true;
+            });
+            setExpandedAccountSliceCards(next);
+          }
+        };
+
+        const totalFilteredBalance = roundCurrency(
+          sortedAccountRows.reduce((s, r) => s + r.acc.balance, 0)
+        );
+        const totalFilteredEarmarked = roundCurrency(
+          sortedAccountRows.reduce((s, r) => s + r.allocatedTotal, 0)
+        );
+        const totalFilteredUnallocated = roundCurrency(
+          sortedAccountRows.reduce((s, r) => s + r.unallocatedAmt, 0)
+        );
+
+        const renderAccountExpandedDetails = (
+          rowData: (typeof accountRowsData)[number],
+          isCompact: boolean
+        ) => {
+          const { acc, allocatedSlices, accountFundRows } = rowData;
+          return (
+            <div className="space-y-3">
+              {/* Allocation Mix Bar */}
+              {acc.balance > 0 && (
+                <div className="w-full h-1.5 bg-slate-200/80 dark:bg-slate-700/80 rounded-full overflow-hidden flex">
+                  {allocatedSlices.map((slice, idx) => (
+                    <div
+                      key={`${slice.name}-${idx}`}
+                      style={{
+                        width: `${Math.min(100, (slice.amount / acc.balance) * 100)}%`,
+                        backgroundColor: sanitizeHexColor(slice.color, '#10b981'),
+                      }}
+                      title={`${slice.name}: ${currencySymbol}${formatNumber(slice.amount)}`}
+                      className="h-full"
+                    />
+                  ))}
+                </div>
+              )}
+
+              {/* Goal Funds Stored Inside This Bank */}
+              <div>
+                <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                  Funds Inside {acc.name} ({accountFundRows.length})
+                </div>
+                {accountFundRows.length > 0 ? (
+                  <div
+                    className={`divide-y divide-slate-200/70 dark:divide-slate-700/60 ${
+                      isCompact ? '' : 'border-t border-b border-slate-200/70 dark:border-slate-700/60'
+                    }`}
+                  >
+                    {accountFundRows.map((row) => {
+                      const rowPct =
+                        acc.balance > 0
+                          ? (row.amount / acc.balance) * 100
+                          : 0;
+                      const safeRowColor = sanitizeHexColor(row.color, '#64748b');
+                      return (
+                        <div
+                          key={row.categoryKey}
+                          className={`py-2 flex items-center justify-between ${isCompact ? 'gap-2' : 'gap-3'} text-xs`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => jumpToGoalFund(row.fundId)}
+                            title="Open this Goal Fund row"
+                            className="flex items-center gap-2 min-w-0 hover:underline text-left cursor-pointer"
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: safeRowColor }}
+                            />
+                            <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                              {row.name}
+                            </span>
+                            {!isCompact && (
+                              <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                                {rowPct.toFixed(0)}%
+                              </span>
+                            )}
+                          </button>
+
+                          <div className={`flex items-center ${isCompact ? 'gap-2' : 'gap-3'} shrink-0`}>
+                            <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                              {currencySymbol}{formatNumber(row.amount)}
+                            </span>
+                            {ledger.accounts.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleOpenTransactionModal(
+                                    'transfer',
+                                    acc.id,
+                                    row.categoryKey,
+                                    row.amount
+                                  )
+                                }
+                                className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap cursor-pointer"
+                              >
+                                {isCompact ? 'Move' : 'Move Bank'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleOpenReallocateModal(
+                                  row.categoryKey,
+                                  undefined,
+                                  acc.id,
+                                  row.amount
+                                )
+                              }
+                              className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap cursor-pointer"
+                            >
+                              {row.isUnallocated ? 'Allocate' : isCompact ? 'Realloc' : 'Reallocate'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400 italic">
+                    No balance assigned in this account yet.
+                  </p>
+                )}
+              </div>
+
+              {/* Account Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenTransactionModal('deposit', acc.id)}
+                    className="min-h-[34px] px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    + Deposit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenTransactionModal('withdraw', acc.id)}
+                    className="min-h-[34px] px-3 py-1 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    - Withdraw
+                  </button>
+                  {ledger.accounts.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenTransactionModal('transfer', acc.id)}
+                      className="min-h-[34px] px-3 py-1 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      Transfer
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedAccountFilter(acc.id);
+                      setSelectedFundFilter('all');
+                      setActiveTab('transactions');
+                    }}
+                    className={`min-h-[34px] px-3 py-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                      isCompact ? 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700' : ''
+                    }`}
+                  >
+                    {isCompact ? 'History' : 'View History'}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenEditAccount(acc)}
+                    className="min-h-[34px] px-2.5 py-1 inline-flex items-center gap-1 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" />
+                    <span>Edit</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenDeleteAccount(acc)}
+                    disabled={ledger.accounts.length <= 1}
+                    title={
+                      ledger.accounts.length <= 1
+                        ? 'Cannot delete the last account'
+                        : 'Delete Account'
+                    }
+                    className="min-h-[34px] px-2.5 py-1 inline-flex items-center gap-1 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        };
+
         return (
         <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2 px-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <div className="text-xs text-slate-600 dark:text-slate-300 truncate">
               <span className="font-bold text-slate-900 dark:text-white">
-                Bank Accounts ({displayedAccounts.length}
-                {displayedAccounts.length !== ledger.accounts.length ? ` of ${ledger.accounts.length}` : ''})
+                Bank Accounts ({sortedAccountRows.length}
+                {sortedAccountRows.length !== ledger.accounts.length ? ` of ${ledger.accounts.length}` : ''})
               </span>
               <span className="hidden sm:inline text-slate-400">
                 {' '}
-                &middot; High-yield banks, e-wallets, MP2, and investment accounts
+                &middot; Click any row to view earmarked goal funds &amp; actions
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              {sortedAccountRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleToggleExpandAllAccounts}
+                  className="h-8 px-2.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold rounded-xl flex items-center gap-1 cursor-pointer transition-colors border border-slate-200 dark:border-slate-800 whitespace-nowrap shadow-2xs"
+                >
+                  {allAccountsExpanded ? (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                      <span>Collapse All</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                      <span>Expand All</span>
+                    </>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setIsManageAccountsModalOpen(true)}
@@ -2259,12 +2968,14 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
                   value={accountSearchQuery}
                   onChange={(e) => setAccountSearchQuery(e.target.value)}
                   placeholder="Search bank or fund..."
+                  aria-label="Search bank accounts or goal funds"
                   className="w-full h-8 pl-8 pr-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 outline-none"
                 />
                 {accountSearchQuery && (
                   <button
                     type="button"
                     onClick={() => setAccountSearchQuery('')}
+                    aria-label="Clear search"
                     className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                     title="Clear search"
                   >
@@ -2275,305 +2986,335 @@ export const SavingsLedgerView: React.FC<SavingsLedgerViewProps> = ({
             </div>
           )}
 
-          {displayedAccounts.length === 0 && ledger.accounts.length > 0 && (
+          {sortedAccountRows.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-6 text-center space-y-2">
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                No Bank Accounts match your current filter
+                {ledger.accounts.length === 0
+                  ? 'No bank accounts configured yet'
+                  : 'No Bank Accounts match your current filter'}
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setAccountSearchQuery('');
-                  setSelectedAccountTypeFilter('all');
-                }}
-                className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-              >
-                Reset Filters
-              </button>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-            {displayedAccounts.map((acc) => {
-              const share = totalCapital > 0 ? (acc.balance / totalCapital) * 100 : 0;
-              const txCount = getAccountTransactionCount(acc.id);
-
-              const allocatedSlices = categoryFunds
-                .filter((cf) => cf.id !== 'fund-general-unallocated' && cf.currentBalance > 0.005)
-                .map((cf) => {
-                  const match = cf.accounts.find((a) => a.accountId === acc.id);
-                  return match && match.amount > 0.005
-                    ? { name: cf.name, color: cf.color, amount: roundCurrency(match.amount) }
-                    : null;
-                })
-                .filter(Boolean) as { name: string; color: string; amount: number }[];
-              const allocatedTotal = roundCurrency(
-                allocatedSlices.reduce((s, item) => s + item.amount, 0)
-              );
-              const unallocatedAmt = Math.max(0, roundCurrency(acc.balance - allocatedTotal));
-
-              return (
-                <div
-                  key={acc.id}
-                  className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-3.5 hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
+              {ledger.accounts.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={handleOpenAddAccount}
+                  className="h-8 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
                 >
-                  <div className="space-y-3">
-                    {/* Header */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <span
-                          className="w-3 h-3 rounded-full shrink-0 mt-1"
-                          style={{ backgroundColor: acc.color }}
-                        />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <h4 className="font-bold text-slate-900 dark:text-white text-sm truncate">
-                              {acc.name}
-                            </h4>
-                            {acc.apy !== undefined && acc.apy > 0 && (
-                              <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
-                                {acc.apy}% APY
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                            {acc.type}
-                            {acc.institution ? ` · ${acc.institution}` : ''}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-0.5 shrink-0 -mr-1 -mt-1">
+                  + Add First Bank Account
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountSearchQuery('');
+                    setSelectedAccountTypeFilter('all');
+                  }}
+                  className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  Reset Filters
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              {/* Desktop Expandable Data Grid */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      <th scope="col" aria-sort={getAccountAriaSort('name')} className="py-2.5 pl-4 pr-3">
                         <button
                           type="button"
-                          onClick={() => handleOpenEditAccount(acc)}
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
-                          title="Edit Account"
+                          onClick={() => toggleAccountSort('name')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            accountSort.key === 'name' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
                         >
-                          <Edit2 className="w-3.5 h-3.5" />
+                          <span>Bank Account</span>
+                          {renderAccountSortIcon('name')}
                         </button>
+                      </th>
+                      <th scope="col" aria-sort={getAccountAriaSort('apy')} className="py-2.5 px-3 text-right whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => handleOpenDeleteAccount(acc)}
-                          disabled={ledger.accounts.length <= 1}
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
-                          title={ledger.accounts.length <= 1 ? 'Cannot delete the last account' : 'Delete Account'}
+                          onClick={() => toggleAccountSort('apy')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            accountSort.key === 'apy' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>APY</span>
+                          {renderAccountSortIcon('apy')}
                         </button>
-                      </div>
-                    </div>
-
-                    {/* Balance & Share */}
-                    <div className="flex items-baseline justify-between gap-2">
-                      <div className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                        {currencySymbol}{formatNumber(acc.balance)}
-                      </div>
-                      <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        {share.toFixed(1)}% of capital &middot; {txCount} {txCount === 1 ? 'entry' : 'entries'}
-                      </span>
-                    </div>
-
-                    {/* Fund Breakdown Inside This Account (Collapsible Flat Hairline Rows — Uniform Card Height) */}
-                    <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-slate-500 dark:text-slate-400">
-                          Earmarked: <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">{currencySymbol}{formatNumber(allocatedTotal)}</strong>
-                        </span>
-                        <span className="text-slate-400 font-mono tabular-nums">
-                          Unallocated: {currencySymbol}{formatNumber(unallocatedAmt)}
-                        </span>
-                      </div>
-
-                      <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden flex">
-                        {allocatedSlices.map((slice, idx) => (
-                          <div
-                            key={`${slice.name}-${idx}`}
-                            style={{
-                              width: `${acc.balance > 0 ? Math.min(100, (slice.amount / acc.balance) * 100) : 0}%`,
-                              backgroundColor: slice.color,
+                      </th>
+                      <th scope="col" aria-sort={getAccountAriaSort('earmarked')} className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleAccountSort('earmarked')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            accountSort.key === 'earmarked' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
+                        >
+                          <span>Earmarked</span>
+                          {renderAccountSortIcon('earmarked')}
+                        </button>
+                      </th>
+                      <th scope="col" aria-sort={getAccountAriaSort('unallocated')} className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleAccountSort('unallocated')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            accountSort.key === 'unallocated' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
+                        >
+                          <span>Unallocated</span>
+                          {renderAccountSortIcon('unallocated')}
+                        </button>
+                      </th>
+                      <th scope="col" aria-sort={getAccountAriaSort('balance')} className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleAccountSort('balance')}
+                          className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ${
+                            accountSort.key === 'balance' ? 'text-slate-900 dark:text-white' : ''
+                          }`}
+                        >
+                          <span>Total Balance</span>
+                          {renderAccountSortIcon('balance')}
+                        </button>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
+                    {sortedAccountRows.map((rowData) => {
+                      const { acc, share, txCount, allocatedSlices, allocatedTotal, unallocatedAmt } = rowData;
+                      const isExpanded = !!expandedAccountSliceCards[acc.id];
+                      const safeAccColor = sanitizeHexColor(acc.color, '#10b981');
+                      return (
+                        <React.Fragment key={acc.id}>
+                          <tr
+                            onClick={() => toggleAccountRow(acc.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                toggleAccountRow(acc.id);
+                              }
                             }}
-                            title={`${slice.name}: ${currencySymbol}${formatNumber(slice.amount)}`}
-                            className="h-full"
-                          />
-                        ))}
-                      </div>
-
-                      {(() => {
-                        const accountFundRows = [
-                          ...allocatedSlices.map((s) => ({
-                            name: s.name,
-                            categoryKey: s.name,
-                            color: s.color,
-                            amount: s.amount,
-                            isUnallocated: false,
-                          })),
-                          ...(unallocatedAmt > 0.005
-                            ? [
-                                {
-                                  name: 'General Reserves (Unallocated)',
-                                  categoryKey: 'General Reserves / Starting Capital',
-                                  color: '#64748b',
-                                  amount: unallocatedAmt,
-                                  isUnallocated: true,
-                                },
-                              ]
-                            : []),
-                        ];
-
-                        if (accountFundRows.length === 0) {
-                          return (
-                            <p className="text-[11px] text-slate-400 italic pt-0.5">
-                              No balance assigned in this account yet
-                            </p>
-                          );
-                        }
-
-                        const isSlicesExpanded = !!expandedAccountSliceCards[acc.id];
-                        const visibleFundRows = isSlicesExpanded
-                          ? accountFundRows
-                          : accountFundRows.slice(0, 2);
-                        const hiddenFundRowCount = Math.max(0, accountFundRows.length - 2);
-
-                        return (
-                          <div>
-                            <div className="pt-0.5 divide-y divide-slate-100 dark:divide-slate-800/60">
-                              {visibleFundRows.map((row) => (
-                                <div
-                                  key={row.categoryKey}
-                                  className="py-1 flex items-center justify-between gap-2 text-xs"
+                            tabIndex={0}
+                            className={`transition-colors cursor-pointer focus-visible:outline-none focus-visible:bg-indigo-50/60 dark:focus-visible:bg-indigo-950/30 ${
+                              isExpanded
+                                ? 'bg-slate-50/90 dark:bg-slate-800/40'
+                                : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+                            }`}
+                          >
+                            <td className="py-3 pl-4 pr-3 max-w-[300px]">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <button
+                                  type="button"
+                                  aria-expanded={isExpanded}
+                                  aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${acc.name}`}
+                                  tabIndex={-1}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleAccountRow(acc.id);
+                                  }}
+                                  className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
                                 >
-                                  <button
-                                    type="button"
-                                    onClick={() => setActiveTab('sinking_funds')}
-                                    title="View in Goal Funds"
-                                    className="flex items-center gap-1.5 min-w-0 hover:underline text-left cursor-pointer"
-                                  >
-                                    <span
-                                      className="w-2 h-2 rounded-full shrink-0"
-                                      style={{ backgroundColor: row.color }}
-                                    />
-                                    <span className="text-slate-700 dark:text-slate-300 truncate">
-                                      {row.name}
+                                  {isExpanded ? (
+                                    <ChevronDown className="w-4 h-4" />
+                                  ) : (
+                                    <ChevronRight className="w-4 h-4" />
+                                  )}
+                                </button>
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: safeAccColor }}
+                                />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 dark:text-white truncate">
+                                    {acc.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                    {acc.type}
+                                    {acc.institution ? ` · ${acc.institution}` : ''}
+                                    <span aria-hidden="true"> &middot; </span>
+                                    <span className="font-mono tabular-nums">
+                                      {txCount} {txCount === 1 ? 'entry' : 'entries'}
                                     </span>
-                                  </button>
-                                  <div className="flex items-center gap-2 shrink-0">
-                                    <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                                      {currencySymbol}{formatNumber(row.amount)}
-                                    </span>
-                                    {ledger.accounts.length > 1 && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleOpenTransactionModal(
-                                            'transfer',
-                                            acc.id,
-                                            row.categoryKey,
-                                            row.amount
-                                          )
-                                        }
-                                        title="Move this slice to another Bank Account"
-                                        className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-                                      >
-                                        Move Bank
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleOpenReallocateModal(
-                                          row.categoryKey,
-                                          undefined,
-                                          acc.id,
-                                          row.amount
-                                        )
-                                      }
-                                      className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                                    >
-                                      {row.isUnallocated ? 'Allocate' : 'Reallocate'}
-                                    </button>
                                   </div>
                                 </div>
-                              ))}
-                            </div>
+                              </div>
+                            </td>
 
-                            {accountFundRows.length > 2 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedAccountSliceCards((prev) => ({
-                                    ...prev,
-                                    [acc.id]: !prev[acc.id],
-                                  }))
-                                }
-                                className="mt-1 w-full pt-1 border-t border-slate-100 dark:border-slate-800/60 flex items-center justify-center gap-1 text-[11px] font-semibold text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 transition-colors cursor-pointer"
-                              >
-                                {isSlicesExpanded ? (
-                                  <>
-                                    <span>Show less</span>
-                                    <ChevronUp className="w-3 h-3" />
-                                  </>
-                                ) : (
-                                  <>
-                                    <span>
-                                      +{hiddenFundRowCount} more fund{hiddenFundRowCount === 1 ? '' : 's'} (Show all {accountFundRows.length})
-                                    </span>
-                                    <ChevronDown className="w-3 h-3" />
-                                  </>
-                                )}
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })()}
-                    </div>
-                  </div>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              {acc.apy !== undefined && acc.apy > 0 ? (
+                                <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                  {acc.apy}%
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
 
-                  {/* Quick Actions */}
-                  <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedAccountFilter(acc.id);
-                        setSelectedFundFilter('all');
-                        setActiveTab('transactions');
-                      }}
-                      className="min-h-[36px] px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      History
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenTransactionModal('withdraw', acc.id)}
-                      className="min-h-[36px] px-2 py-1 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      <span>- Withdraw</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenTransactionModal('deposit', acc.id)}
-                      className="min-h-[36px] px-2 py-1 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      <span>+ Deposit</span>
-                    </button>
+                            <td className="py-3 px-3 text-right whitespace-nowrap">
+                              <div className="font-mono tabular-nums font-semibold text-slate-800 dark:text-slate-200">
+                                {currencySymbol}{formatNumber(allocatedTotal)}
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                {allocatedSlices.length}{' '}
+                                {allocatedSlices.length === 1 ? 'fund' : 'funds'}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              {currencySymbol}{formatNumber(unallocatedAmt)}
+                            </td>
+
+                            <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
+                              <div className="font-mono tabular-nums font-bold text-sm text-slate-900 dark:text-white">
+                                {currencySymbol}{formatNumber(acc.balance)}
+                              </div>
+                              <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                                {share.toFixed(1)}% of capital
+                              </div>
+                            </td>
+                          </tr>
+
+                          {isExpanded && (
+                            <tr className="bg-slate-50/70 dark:bg-slate-800/25">
+                              <td colSpan={5} className="px-4 py-3.5 pl-12">
+                                {renderAccountExpandedDetails(rowData, false)}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 text-xs font-bold text-slate-900 dark:text-white">
+                      <td className="py-2.5 pl-4 pr-3" colSpan={2}>
+                        Total ({sortedAccountRows.length}{' '}
+                        {sortedAccountRows.length === 1 ? 'account' : 'accounts'})
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                        {currencySymbol}{formatNumber(totalFilteredEarmarked)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {currencySymbol}{formatNumber(totalFilteredUnallocated)}
+                      </td>
+                      <td className="py-2.5 pl-3 pr-4 text-right font-mono tabular-nums text-sm whitespace-nowrap">
+                        {currencySymbol}{formatNumber(totalFilteredBalance)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+
+              {/* Mobile Expandable List */}
+              <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800/80">
+                <div className="px-3.5 py-2 bg-slate-50/70 dark:bg-slate-800/40 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                    Sort by
+                  </span>
+                  <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
+                    {(
+                      [
+                        { key: 'balance', label: 'Balance' },
+                        { key: 'name', label: 'Name' },
+                        { key: 'earmarked', label: 'Earmarked' },
+                        { key: 'unallocated', label: 'Free' },
+                        { key: 'apy', label: 'APY' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => toggleAccountSort(opt.key)}
+                        className={`h-6 px-2 rounded-md font-semibold inline-flex items-center gap-0.5 whitespace-nowrap cursor-pointer transition-colors ${
+                          accountSort.key === opt.key
+                            ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/60'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {accountSort.key === opt.key &&
+                          (accountSort.dir === 'asc' ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          ))}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              );
-            })}
+                {sortedAccountRows.map((rowData) => {
+                  const { acc, share, allocatedTotal, unallocatedAmt } = rowData;
+                  const isExpanded = !!expandedAccountSliceCards[acc.id];
+                  const safeAccColor = sanitizeHexColor(acc.color, '#10b981');
+                  return (
+                    <div key={acc.id}>
+                      <button
+                        type="button"
+                        onClick={() => toggleAccountRow(acc.id)}
+                        aria-expanded={isExpanded}
+                        className="w-full text-left p-3.5 flex items-start justify-between gap-3 cursor-pointer hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span className="text-slate-400 mt-0.5 shrink-0">
+                            {isExpanded ? (
+                              <ChevronDown className="w-4 h-4" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4" />
+                            )}
+                          </span>
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: safeAccColor }}
+                              />
+                              <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {acc.name}
+                              </span>
+                              {acc.apy !== undefined && acc.apy > 0 && (
+                                <span className="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400 shrink-0">
+                                  {acc.apy}%
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono tabular-nums">
+                              Earmarked {currencySymbol}{formatNumber(allocatedTotal)}
+                              <span aria-hidden="true"> &middot; </span>
+                              Free {currencySymbol}{formatNumber(unallocatedAmt)}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 font-mono tabular-nums">
+                          <div className="text-xs font-bold text-slate-900 dark:text-white">
+                            {currencySymbol}{formatNumber(acc.balance)}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {share.toFixed(1)}%
+                          </div>
+                        </div>
+                      </button>
 
-            {/* Quick Add Account Tile */}
-            <button
-              type="button"
-              onClick={handleOpenAddAccount}
-              className="border border-dashed border-slate-300 dark:border-slate-700 hover:border-emerald-500 dark:hover:border-emerald-500 rounded-2xl p-5 flex flex-col items-center justify-center gap-2 text-slate-500 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer min-h-[160px] bg-slate-50/40 dark:bg-slate-900/40"
-            >
-              <div className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center">
-                <Plus className="w-4 h-4" />
+                      {isExpanded && (
+                        <div className="px-3.5 pb-3.5 pt-2 bg-slate-50/70 dark:bg-slate-800/25 border-t border-slate-100 dark:border-slate-800">
+                          {renderAccountExpandedDetails(rowData, true)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="p-3.5 bg-slate-50/80 dark:bg-slate-800/40 flex items-center justify-between text-xs font-bold text-slate-900 dark:text-white">
+                  <span>Total ({sortedAccountRows.length})</span>
+                  <span className="font-mono tabular-nums">
+                    {currencySymbol}{formatNumber(totalFilteredBalance)}
+                  </span>
+                </div>
               </div>
-              <span className="text-xs font-semibold">Add Bank Account</span>
-              <span className="text-[11px] text-slate-400">Digital Bank, MP2, E-Wallet, Brokerage</span>
-            </button>
-          </div>
+            </div>
+          )}
         </div>
         );
       })()}

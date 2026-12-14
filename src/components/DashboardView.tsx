@@ -30,6 +30,7 @@ import {
   formatCurrency,
   getLoanPaymentPrincipalPortion,
   roundCurrency,
+  sanitizeHexColor,
 } from '../utils/budgetCalculations';
 import { CashflowChart } from './charts/CashflowChart';
 import { CapitalGrowthChart } from './charts/CapitalGrowthChart';
@@ -357,7 +358,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         } else {
           fundName =
             resolveCanonicalSinkingFundName(
-              rawWithdrawCat || tx.note.replace(/^Withdrawal:\s*/i, '').trim(),
+              rawWithdrawCat || (tx.note || '').replace(/^Withdrawal:\s*/i, '').trim(),
               rawWithdrawCat,
               knownCanonicalPool
             ) || 'General Withdrawal';
@@ -826,7 +827,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           <div className="flex items-center gap-2 min-w-0">
                             <span
                               className="w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{ backgroundColor: fund.color }}
+                              style={{ backgroundColor: sanitizeHexColor(fund.color, '#10b981') }}
                             />
                             <div className="min-w-0">
                               <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
@@ -862,7 +863,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <div className="flex items-center gap-2 min-w-0">
                         <span
                           className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: acc.color || '#10b981' }}
+                          style={{ backgroundColor: sanitizeHexColor(acc.color, '#10b981') }}
                         />
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">

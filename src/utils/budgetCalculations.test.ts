@@ -49,6 +49,7 @@ import {
   buildOverallExpenseReport,
   buildExpenseReportCsv,
   escapeSafeCsvCell,
+  sanitizeHexColor,
   FundAccountSliceEntry,
 } from './budgetCalculations';
 import {
@@ -8188,5 +8189,75 @@ describe('50. Overall Expense Report Across Accounts & CSV Export', () => {
     assert.equal(bpiSummary?.color, '#f43f5e');
   });
 });
+
+describe('51. Expandable Data Grid Security, Hex Color Allowlist & Intent Fragment Hardening', () => {
+  it('validates hex colors strictly and rejects malformed or script-like CSS values', () => {
+    assert.equal(sanitizeHexColor('#10b981'), '#10b981');
+    assert.equal(sanitizeHexColor('#abc'), '#abc');
+    assert.equal(sanitizeHexColor('#11223344'), '#11223344');
+    assert.equal(sanitizeHexColor('  #3B82F6  '), '#3B82F6');
+    assert.equal(sanitizeHexColor('javascript:alert(1)', '#64748b'), '#64748b');
+    assert.equal(sanitizeHexColor('url(https://evil.example/x)', '#10b981'), '#10b981');
+    assert.equal(sanitizeHexColor('#12345', '#10b981'), '#10b981');
+    assert.equal(sanitizeHexColor(null, '#f43f5e'), '#f43f5e');
+  });
+
+  it('normalizes malformed account colors and missing transaction strings during recalculateLedgerRunningTotals', () => {
+    const ledger: any = {
+      initialCapital: 0,
+      accounts: [
+        { id: 'acc-1', name: 'SeaBank', type: 'Digital Bank', color: 'expression(alert(1))', balance: 5000 },
+      ],
+      transactions: [
+        {
+          id: 'tx-legacy',
+          date: '2026-03-01',
+          year: 2026,
+          accountId: 'acc-1',
+          amount: 5000,
+          source: 'manual_deposit',
+          category: 'Emergency Fund',
+          runningTotalCapital: 0,
+        },
+      ],
+      lastUpdated: '2026-03-01',
+    };
+
+    FinanceStorageService.recalculateLedgerRunningTotals(ledger);
+    assert.equal(ledger.accounts[0].color, '#10b981');
+    assert.equal(ledger.transactions[0].note, '');
+    assert.equal(ledger.transactions[0].accountName, '');
+    assert.equal(ledger.transactions[0].period, '');
+    assert.equal(ledger.transactions[0].runningTotalCapital, 5000);
+  });
+
+  it('strips crafted #Intent URL fragments when generating Android Chrome Intent redirect links', () => {
+    const origWindow = (globalThis as any).window;
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: {
+          location: {
+            href: 'https://capitalflow.example/app?fbclid=123#Intent;package=com.evil.app;end',
+          },
+          matchMedia: () => ({ matches: false }),
+        },
+        configurable: true,
+      });
+
+      const env = getBrowserEnvironmentInfo(
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 FBAN/Messenger',
+        'https://m.facebook.com/'
+      );
+      assert.equal(env.isAndroid, true);
+      assert.ok(env.chromeIntentUrl);
+      assert.equal(env.chromeIntentUrl!.includes('com.evil.app'), false);
+      assert.equal(env.chromeIntentUrl!.includes('fbclid'), false);
+      assert.ok(env.chromeIntentUrl!.startsWith('intent://capitalflow.example/app#Intent;scheme=https;package=com.android.chrome;'));
+    } finally {
+      Object.defineProperty(globalThis, 'window', { value: origWindow, configurable: true });
+    }
+  });
+});
+
 
 

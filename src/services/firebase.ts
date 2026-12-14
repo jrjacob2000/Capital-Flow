@@ -429,12 +429,14 @@ export const getBrowserEnvironmentInfo = (
   let safariSchemeUrl: string | null = null;
   try {
     const parsedUrl = new URL(rawUrl);
-    // Enforce strict http/https protocol to prevent arbitrary scheme or intent injection
+    // Enforce strict http/https protocol and strip fragments (#...) to prevent
+    // arbitrary scheme or Android #Intent; parameter injection via crafted links.
     if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
       parsedUrl.searchParams.delete('fbclid');
+      parsedUrl.hash = '';
       cleanUrl = parsedUrl.toString();
 
-      const hostAndPath = `${parsedUrl.host}${parsedUrl.pathname}${parsedUrl.search}${parsedUrl.hash}`;
+      const hostAndPath = `${parsedUrl.host}${parsedUrl.pathname}${parsedUrl.search}`;
       const safeProtocol = parsedUrl.protocol.replace(':', '');
       if (isAndroid) {
         chromeIntentUrl = `intent://${hostAndPath}#Intent;scheme=${safeProtocol};package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(cleanUrl)};end`;

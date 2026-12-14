@@ -60,6 +60,7 @@ import {
   getLoanPaymentPrincipalPortion,
   computePeriodicLoanBreakdown,
   roundCurrency,
+  sanitizeHexColor,
   FundAccountSliceEntry,
 } from '../utils/budgetCalculations';
 import { auth, sanitizeErrorForLog } from './firebase';
@@ -1938,9 +1939,19 @@ export class FinanceStorageService {
    * Recalculates runningTotalCapital chronologically across all ledger transactions
    */
   static recalculateLedgerRunningTotals(ledger: SavingsLedgerData): void {
+    if (Array.isArray(ledger.accounts)) {
+      ledger.accounts.forEach((acc) => {
+        if (acc) {
+          acc.color = sanitizeHexColor(acc.color, '#10b981');
+        }
+      });
+    }
     let runningTotal = ledger.initialCapital || 0;
     const sorted = sortLedgerTransactionsForAggregation(ledger.transactions);
     sorted.forEach((tx) => {
+      if (typeof tx.note !== 'string') tx.note = '';
+      if (typeof tx.accountName !== 'string') tx.accountName = '';
+      if (typeof tx.period !== 'string') tx.period = '';
       if (tx.source === 'withdrawal') {
         runningTotal = Math.max(0, Math.round((runningTotal - tx.amount) * 100) / 100);
       } else if (tx.source !== 'transfer' && tx.source !== 'reallocation') {

@@ -2705,8 +2705,7 @@ export function buildOverallExpenseReport(
     const accountLabel =
       (matchedAcc?.name || tx.accountName || 'Bank Account').trim() || 'Bank Account';
     const accountKey = `bank:${matchedAcc?.id || tx.accountId || accountLabel.toLowerCase()}`;
-    const rawAccColor = typeof matchedAcc?.color === 'string' ? matchedAcc.color.trim() : '';
-    const accountColor = /^#[0-9a-fA-F]{3,8}$/.test(rawAccColor) ? rawAccColor : '#f43f5e';
+    const accountColor = sanitizeHexColor(matchedAcc?.color, '#f43f5e');
 
     const rawCat = (tx.category || '').trim();
     const isUnallocCat =
@@ -3081,6 +3080,18 @@ export function buildOverallExpenseReport(
     availableCategories: Array.from(categoryOptionsSet).sort((a, b) => a.localeCompare(b)),
   };
 }
+
+/**
+ * Validates a hex color string against a strict allowlist (#RGB, #RGBA, #RRGGBB, #RRGGBBAA)
+ * before it is used in inline CSS styles. Falls back to a safe default color otherwise.
+ */
+export const sanitizeHexColor = (rawColor: unknown, fallback: string = '#10b981'): string => {
+  if (typeof rawColor !== 'string') return fallback;
+  const trimmed = rawColor.trim();
+  return /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)
+    ? trimmed
+    : fallback;
+};
 
 /**
  * Sanitizes and escapes a CSV cell per RFC 4180 while preventing spreadsheet

@@ -16,10 +16,16 @@
   - Eliminated a redundant second full-report scan in `ReportsView.tsx` by deriving the filtered Expense Ledger slice directly from `rankingReport.items`, and unified CSV escaping across Budget Sheet and Reports exports onto a single shared `escapeSafeCsvCell` helper.
   - Synchronized year-scoped dates, period defaults, and active item/category/account filters when switching years; normalized reversed custom date ranges (`startDate > endDate`); scoped bi-weekly monthly trend bar clicks to the full calendar month (`P1 + P2`); and prevented tiny SVG trend bars from overlapping or bleeding past the chart baseline.
 
+- **Expandable Data Grid Audit, Accessibility & Deduplication (`src/components/SavingsLedgerView.tsx`, `src/components/DashboardView.tsx`, `src/services/storageService.ts`)**:
+  - Deduplicated ~230 lines of repeated desktop/mobile expanded row markup into shared `renderFundExpandedDetails` and `renderAccountExpandedDetails` helpers, and pre-indexed account transaction counts in `useMemo` instead of rescanning all ledger transactions per row.
+  - Added keyboard row expansion (`tabIndex={0}`, `Enter`/`Space`), semantic `aria-expanded` toggle buttons, `aria-sort` column headers with active directional indicators (`ChevronUp`/`ChevronDown`), and compact mobile sort controls for both Goal Funds and Bank Accounts.
+  - Cleared destination tab filters on cross-tab jumps (Bank Account <-> Goal Fund) and guarded stale category chips when toggling `Hide ₱0`, so clicked target rows are always visible.
+  - Added defensive null-string guards on `tx.note`, `tx.accountName`, and `tx.period`, plus empty-account and self-transfer guards in `handleRecordDeposit` and `handleRecordTransfer`.
+
 # Security Summary
 
-**Reviewed Files**: 21
-**Issues Resolved**: 9
+**Reviewed Files**: 25
+**Issues Resolved**: 12
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
@@ -29,8 +35,11 @@
 | Browser Storage Token Exposure | `src/services/firebase.ts` | 593 | Google Drive OAuth bearer tokens were previously cached in `sessionStorage` / `localStorage`. | High | Fixed | Isolated `cachedAccessToken` strictly in JS module memory and scrubbed legacy storage keys on startup and sign-out. |
 | Spreadsheet Import Sanitization & Bounds | `src/utils/excelImportParser.ts`, `src/components/ExcelImportModal.tsx` | 21, 162 | Imported spreadsheet headers and cell values were not stripped of prototype-pollution keys or bounded in size, and optional SheetJS formula/HTML/VBA parsers remained enabled. | Medium | Fixed | Added `sanitizeSpreadsheetCell` and `sanitizeSpreadsheetRows` with row/column/cell limits, disabled `cellFormula`, `cellHTML`, `cellStyles`, and `bookVBA` in `XLSX.read`, and filtered forbidden prototype keys from `wb.SheetNames`. |
 | Reports & Budget CSV Export Formula Injection & Filename Sanitization | `src/utils/budgetCalculations.ts`, `src/components/ReportsView.tsx`, `src/components/BudgetSpreadsheetView.tsx` | 3064, 234, 1519 | Reports CSV export did not guard against leading whitespace or newlines before formula prefixes (`=`, `+`, `-`, `@`) or null bytes, used a duplicate escaping helper separate from Budget Sheet CSV export, and did not sanitize the CSV download filename slug. | Medium | Fixed | Unified CSV exports onto a shared hardened `escapeSafeCsvCell` that strips null bytes and escapes leading whitespace/newline formula prefixes with `'`, and sanitized the Reports CSV filename slug with `/[^a-zA-Z0-9_-]/g`. |
-| Account Color Allowlist Validation | `src/utils/budgetCalculations.ts` | 2708 | Account color values loaded from stored or restored JSON data were passed into report summaries without hex format validation. | Low | Fixed | Validated bank account colors against `/^#[0-9a-fA-F]{3,8}$/` with a safe fallback (`#f43f5e`). |
-| Source Balance & Uncategorized Transfer Integrity | `src/components/LoansView.tsx`, `src/services/storageService.ts` | 952, 2377 | Pre-funded loan deductions did not block amounts exceeding the chosen Goal Fund's slice in the selected Bank Account, and uncategorized transfers could be matched by custom memo text during Goal Fund rename/delete. | Low | Fixed | Enforced `fundBalBefore` and `accBalBefore` bounds in `handleSubmitPayment` / Record Loan Payment modal and excluded uncategorized `transfer` rows from memo-based fallback matching in `renameOrMergeSinkingFund` and `deleteSinkingFund`. |
+| Android Intent URL Fragment Injection | `src/services/firebase.ts` | 437 | `getBrowserEnvironmentInfo` included `parsedUrl.hash` directly in `intent://...#Intent;...`, which could allow a crafted `#Intent;...` URL fragment to inject Intent parameters. | Medium | Fixed | Cleared `parsedUrl.hash` before constructing `cleanUrl`, `chromeIntentUrl`, and `safariSchemeUrl`. |
+| Profile Avatar URL Protocol Validation | `src/components/Header.tsx` | 279 | `driveStatus.userPhoto` was passed directly to `<img src={...}>` without enforcing an `https://` protocol check. | Low | Fixed | Restricted avatar image rendering strictly to `https://` URLs with automatic fallback to the user initial badge. |
+| Account & Goal Fund Color Allowlist Validation | `src/utils/budgetCalculations.ts`, `src/components/SavingsLedgerView.tsx`, `src/components/DashboardView.tsx`, `src/services/storageService.ts` | 3088, 2005, 827, 1943 | Account and fund color values loaded from stored or restored JSON data were passed into inline CSS `backgroundColor` styles in Savings Ledger and Dashboard views without hex format validation. | Low | Fixed | Exported a shared `sanitizeHexColor` allowlist helper (`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`), applied it on ledger recalculation and across `SavingsLedgerView`, `DashboardView`, and `ReportsView`. |
+| Source Balance & Uncategorized Transfer Integrity | `src/components/LoansView.tsx`, `src/services/storageService.ts`, `src/components/SavingsLedgerView.tsx` | 952, 2377, 1291 | Pre-funded loan deductions did not block amounts exceeding the chosen Goal Fund's slice in the selected Bank Account, uncategorized transfers could be matched by custom memo text during Goal Fund rename/delete, and single-account ledgers could fall back to self-transfers if destination account was unset. | Low | Fixed | Enforced `fundBalBefore` and `accBalBefore` bounds in `handleSubmitPayment`, excluded uncategorized `transfer` rows from memo fallback matching, and added empty-account and self-transfer guards in `handleRecordDeposit` and `handleRecordTransfer`. |
+| Dependency Audit (`xlsx@0.18.5` & Transitive Packages) | `package.json` | 27 | `bun audit` flagged upstream advisories in SheetJS `xlsx@0.18.5` (newer versions are not published to npm) and unused/transitive server packages. | Low | Needs Follow-Up | SheetJS is strictly isolated to client-side user uploads with a 10 MB size cap, formula/HTML/VBA parsing disabled, and prototype-key sanitization; consider migrating to a maintained npm spreadsheet parser if needed in a future release. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
@@ -39,6 +48,7 @@
 | Firestore Access Control & Schema Validation | `firestore.rules` | Enforces verified-email sign-in (`request.auth.token.email_verified == true`), strict per-user document isolation (`request.auth.uid == userId`), immutable ownership fields, and strict schema validation. |
 | Google Drive API & JSON Restore Sanitization | `src/services/driveService.ts`, `src/services/storageService.ts` | Every Drive file/folder ID is validated via `sanitizeDriveId`, and all imported or Drive-restored JSON files pass through `sanitizeImportedJson` to strip prototype-pollution keys. |
 | Spreadsheet Import & CSV Export Hardening | `src/utils/budgetCalculations.ts`, `src/components/ExcelImportModal.tsx`, `src/components/ReportsView.tsx` | Uploaded Excel files are capped at 10 MB and parsed with formulas, HTML, styles, and VBA disabled plus prototype-key stripping; all exported CSV files neutralize formula triggers (including leading whitespace/newline bypasses) and sanitize download filenames. |
+| URL, Intent & Color Allowlists | `src/services/firebase.ts`, `src/components/Header.tsx`, `src/utils/budgetCalculations.ts` | In-app browser redirect URLs enforce `http:`/`https:` and strip fragments (`#...`), avatar images require `https://`, external links use `rel="noopener noreferrer"`, and all persisted color values pass `sanitizeHexColor`. |
 | Source Balance Bounds Enforcement | `src/utils/budgetCalculations.ts`, `src/components/SavingsLedgerView.tsx`, `src/components/LoansView.tsx` | All outflow and relocation actions (Transfer, Withdraw, Reallocate, Edit Ledger Entry, and Pre-Funded Loan Payment) enforce `validateSourceFromBalance` so outflows never exceed the selected Goal Fund's slice in that bank account or the bank account's physical balance. |
 | Safe React Rendering & Iframe Compliance | `src/components/ReportsView.tsx`, `src/components/LoansView.tsx`, `src/components/SavingsLedgerView.tsx` | All user inputs (expense titles, categories, loan names, fund names, account names, transaction memos) are rendered via safe JSX text bindings without `dangerouslySetInnerHTML`, `innerHTML`, or blocking `window.alert` / `window.open` calls. |
 
@@ -112,5 +122,52 @@ Exported a single hardened `escapeSafeCsvCell` helper in `src/utils/budgetCalcul
 
 #### Conclusion
 **Fix Verified** - Verified via unit tests in `src/utils/budgetCalculations.test.ts` (Suite 50) that leading-whitespace, newline, tab, and null-byte formula payloads are neutralized across all CSV exports.
+
+### 4. Android Chrome Intent URL Fragment Injection Guard
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Crafted URL Fragment Injection into Android Intent Redirect Link |
+| Impact | Medium |
+| Affected File | `src/services/firebase.ts:436` |
+| Test Scenario | Open the app inside an Android in-app browser via a crafted link `https://capitalflow.example/app?fbclid=123#Intent;package=com.evil.app;end`. |
+
+#### How It Was Fixed
+Cleared `parsedUrl.hash = ''` and removed `${parsedUrl.hash}` from `hostAndPath` in `getBrowserEnvironmentInfo` before assembling `chromeIntentUrl` and `safariSchemeUrl`, ensuring only the validated `http:`/`https:` host, path, and cleaned query parameters are ever emitted.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Crafted URL with `#Intent;package=com.evil.app;end` enters `getBrowserEnvironmentInfo` at `src/services/firebase.ts:431` | Parsed by `new URL(rawUrl)` |
+| 2 | Reaches `parsedUrl.hash = ''` at `src/services/firebase.ts:436` and builds `hostAndPath` without hash at line 439 | Malicious `#Intent;` fragment is stripped completely |
+| 3 | Resulting `chromeIntentUrl` targets only `package=com.android.chrome` with cleaned fallback URL | **Handled Safely** |
+
+#### Conclusion
+**Fix Verified** - Verified via unit test in `src/utils/budgetCalculations.test.ts` (Suite 51) that crafted `#Intent;...` fragments cannot alter or override Android Intent parameters.
+
+### 5. Ledger Account & Fund Hex Color Allowlist Validation
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Unvalidated Persisted Color Value in Inline CSS Style Binding |
+| Impact | Low |
+| Affected File | `src/utils/budgetCalculations.ts:3088`, `src/services/storageService.ts:1943`, `src/components/SavingsLedgerView.tsx:2005` |
+| Test Scenario | Restore a ledger JSON containing an account with `color: "expression(alert(1))"` or `"url(https://evil.example/x)"`. |
+
+#### How It Was Fixed
+Added a shared `sanitizeHexColor` allowlist validator (`/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/`) in `src/utils/budgetCalculations.ts`, enforced it on all accounts during `FinanceStorageService.recalculateLedgerRunningTotals`, and applied it at render time across `SavingsLedgerView.tsx`, `DashboardView.tsx`, and `ReportsView.tsx`.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Restored account with `color: "expression(alert(1))"` enters `recalculateLedgerRunningTotals` at `src/services/storageService.ts:1943` | Passed to `sanitizeHexColor(acc.color, '#10b981')` |
+| 2 | Fails strict hex allowlist regex at `src/utils/budgetCalculations.ts:3091` | Replaced with safe fallback `#10b981` |
+| 3 | Rendered in expandable data grid and dashboard style dots | **Handled Safely** |
+
+#### Conclusion
+**Fix Verified** - Verified via unit tests in `src/utils/budgetCalculations.test.ts` (Suite 51) that non-hex CSS values are rejected and normalized before reaching inline styles.
+
 
 
